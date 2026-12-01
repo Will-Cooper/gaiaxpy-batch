@@ -10,7 +10,7 @@ astroquery==0.4.11
 beautifulsoup4==4.15.0
 certifi==2026.10.23
 cffi==2.1.1
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
 contourpy==1.4.0
 cryptography==50.0.2
 cycler==0.12.1
