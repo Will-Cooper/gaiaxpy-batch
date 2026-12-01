@@ -4,7 +4,7 @@
 #   python -m pip install . && python -m pip freeze --exclude-editable
 # then drop gaiaxpy-batch, pip, setuptools and wheel (pyproject.toml has the looser ranges)
 aenum==3.1.17
-astropy==8.0.2
+astropy==8.0.3
 astropy-iers-data==0.2026.10.19.0.52.1
 astroquery==0.4.11
 beautifulsoup4==4.15.0
