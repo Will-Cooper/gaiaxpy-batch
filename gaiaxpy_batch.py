@@ -622,7 +622,9 @@ def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int
                 if len(coeffs):
                     res, samplings, failed = _calibrate_rows(coeffs, **kwargs)
             if samplings and wave is None:  # GaiaXPy's default sampling, needed to resume
-                np.save(os.path.join(partdir, 'sampling.npy'), np.asarray(samplings[0], dtype=float))
+                tmp = os.path.join(partdir, f'{name}.sampling.npy')  # workers may write it at once: atomically
+                np.save(tmp, np.asarray(samplings[0], dtype=float))
+                os.replace(tmp, os.path.join(partdir, 'sampling.npy'))
             done = pd.concat(res + [pd.DataFrame({'source_id': list(failed), 'reason': list(failed.values())})],
                              ignore_index=True)
             done.to_parquet(part(url) + '.tmp')
