@@ -13,7 +13,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
 from contextlib import redirect_stdout
 from getpass import getpass
-from io import StringIO
+from io import BytesIO, StringIO
+import json
 import logging
 import os
 import re
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 from typing import Callable, Dict, List, Optional, Tuple, Union
+from urllib.request import Request, urlopen
 
 from astropy.io import fits
 from astropy.table import Table
@@ -32,6 +34,7 @@ import gaiaxpy
 from gaiaxpy import calibrate, convert, pwl_range, pwl_to_wl, wl_to_pwl
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from tqdm import tqdm
 
 __version__ = '2.0.2'  # the single source of the version, read by pyproject.toml
@@ -55,6 +58,11 @@ ABORT_AFTER = 3  # chunks in a row failing every retry before the archive is tak
 RETRIEVAL_TYPES = {'dr3': 'XP_CONTINUOUS', 'dr4': 'MEAN_SPECTRUM_XP'}
 DEFAULT_RELEASE = 'dr4'
 GAIA_SERVER = 'https://gea.esac.esa.int/'
+# DR4 bulk XP files: 139567 parquet files of ~13000 sources each, in source_id order (21 TB)
+BULK_CDN = 'https://cdn.gea.esac.esa.int/'
+BULK_LISTING = 'https://gaia-dr4.eu-1.cdn77-storage.com/'  # the listing service behind the CDN's file browser
+BULK_PREFIX = 'Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/data/'
+VOTABLE_EXTENSIONS = ('.vot', '.xml')
 
 ID_PATTERN = re.compile(r'^\s*(?:Gaia\s*)?(?:(DR\d)\s*)?(\d{1,19})\s*$', re.IGNORECASE)  # 123 or Gaia DR4 123
 UNSAFE_PATTERN = re.compile(r'[^\w.+-]+')  # characters replaced by _ in file names
@@ -69,6 +77,11 @@ NOT_ATTEMPTED = 'not attempted'  # the downloads were stopped (archive unavailab
 CALIBRATION_FAILED = 'calibration failed'
 INVALID_ID = 'invalid source ID'
 INCOMPLETE = (DOWNLOAD_FAILED, NOT_ATTEMPTED)  # reasons worth trying again later
+
+DEFAULT_POINTS = {'dr3': 343, 'dr4': 685}  # wavelengths of GaiaXPy's default calibrate sampling
+CSV_BYTES = 16  # per flux or flux error value in a csv, measured
+FILE_BYTES = {'fits': 8 * 3, 'txt': 25 * 3}  # per wavelength in a per-object file, plus FILE_OVERHEAD
+FILE_OVERHEAD = 8192  # bytes per per-object file (fits headers, disk blocks)
 
 
 def parse_sampling(func: str, start: float, end: float, step: float) -> np.ndarray:
@@ -85,7 +98,7 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Command line arguments, named as the keywords of batch"""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('-f', '--filename', required=True, metavar='Filename',
-                        help='Input CSV file containing the Gaia Source IDs')
+                        help='Input CSV or VOTable (.vot, .xml) file containing the Gaia Source IDs')
     parser.add_argument('-r', '--release', type=str.lower, choices=tuple(RETRIEVAL_TYPES), default=DEFAULT_RELEASE,
                         help=f'Gaia data release to download the spectra from (default: {DEFAULT_RELEASE})')
     parser.add_argument('-s', '--sampling', nargs=4, metavar=('numpy function', 'start', 'end', 'step'),
@@ -119,6 +132,9 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
                              f'(default: {RETRY_DELAY:.0f})')
     parser.add_argument('--timeout', default=TIMEOUT, type=float,
                         help=f'Seconds without a response before a connection is given up (default: {TIMEOUT:.0f})')
+    parser.add_argument('--bulk', action='store_true',
+                        help='Read the spectra from the DR4 bulk files (21 TB, streamed: about 150 MB per worker '
+                             'at a time) instead of asking the archive for them; for long lists. Resumes if run again')
     parser.add_argument('-a', '--anonymous', action='store_true',
                         help='Query the archive without logging in (otherwise uses $GAIA_USERNAME and '
                              '$GAIA_PASSWORD, or prompts)')
@@ -494,9 +510,24 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
         shutil.rmtree(workdir, ignore_errors=True)
     if state['abort']:
         log.error(state['abort'])
+    if not res and state['abort']:
+        raise ArchiveUnavailable(state['abort'])
+    # e.g. chunks cancelled by an interruption
+    return _assemble(res, samplings, failed, wave, xpids, NOT_ATTEMPTED if state['abort'] else DOWNLOAD_FAILED)
+
+
+def _assemble(res: List[pd.DataFrame], samplings: List[np.ndarray], failed: Dict[int, str],
+              wave: Optional[np.ndarray], xpids: List[int], unknown: str) -> Tuple[pd.DataFrame, np.ndarray,
+                                                                                  Dict[int, str]]:
+    """
+    Combines calibrated pieces into (source_id/flux/flux_error, ascending wavelengths, {source ID: reason} in input
+    order, unknown for sources without a result or reason), raising if there are no spectra
+    """
+    found = set()
+    for piece in res:
+        found.update(piece.source_id.astype(np.int64))
+    failed = {xid: failed.get(xid, unknown) for xid in xpids if xid not in found}  # input order
     if not res:
-        if state['abort']:
-            raise ArchiveUnavailable(state['abort'])
         reasons = list(failed.values())
         summary = ', '.join(f'{reasons.count(reason)} {reason}' for reason in sorted(set(reasons)))
         if any(reason in INCOMPLETE for reason in reasons):
@@ -510,10 +541,124 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
         wave = wave[order]
         for col in ('flux', 'flux_error'):
             stackdf[col] = [np.asarray(arr)[order] for arr in stackdf[col]]
-    found = set(stackdf.source_id.astype(np.int64))
-    unknown = NOT_ATTEMPTED if state['abort'] else DOWNLOAD_FAILED  # e.g. chunks cancelled by an interruption
-    failed = {xid: failed.get(xid, unknown) for xid in xpids if xid not in found}  # input order
     return stackdf, wave, failed
+
+
+def bulk_files() -> List[str]:
+    """URLs of the DR4 bulk XP files (the listing service gives 1000 per page)"""
+    keys = []
+    while True:
+        marker = f'&marker={keys[-1]}' if keys else ''
+        page = urlopen(f'{BULK_LISTING}?prefix={BULK_PREFIX}{marker}').read().decode()
+        keys += re.findall(r'<Key>([^<]+\.parquet)</Key>', page)
+        if '<IsTruncated>true</IsTruncated>' not in page:
+            break
+    if not keys:
+        raise ArchiveError(f'No bulk XP files listed at {BULK_LISTING}?prefix={BULK_PREFIX}')
+    return [BULK_CDN + key for key in keys]
+
+
+def bulk_range(url: str) -> Tuple[int, int]:
+    """The smallest and largest source ID in a bulk parquet file, from its footer (two small range requests)"""
+    def tail(nbytes: int) -> bytes:
+        return urlopen(Request(url, headers={'Range': f'bytes=-{nbytes}'})).read()
+    footer = int.from_bytes(tail(8)[:4], 'little')  # the file ends with the footer length and PAR1
+    meta = pq.ParquetFile(BytesIO(b'PAR1' + tail(footer + 8))).metadata
+    column = meta.schema.names.index('source_id')
+    stats = [meta.row_group(i).column(column).statistics for i in range(meta.num_row_groups)]
+    return min(stat.min for stat in stats), max(stat.max for stat in stats)
+
+
+def bulk_rows(url: str, ids: List[int]) -> pd.DataFrame:
+    """The rows of a bulk parquet file for the source IDs (the file is read into memory, not saved)"""
+    return pq.read_table(BytesIO(urlopen(url).read()), filters=[('source_id', 'in', ids)]).to_pandas()
+
+
+def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int = RETRIES,
+                  retry_delay: Optional[float] = None, timeout: float = TIMEOUT,
+                  **kwargs) -> Tuple[pd.DataFrame, np.ndarray, Dict[int, str]]:
+    """
+    As download_xp, but reads the spectra from the DR4 bulk files, workers at a time, skipping files without any of
+    the sources (from their footers). The results of each file are kept in partdir, so that running again with the
+    same options resumes; batch deletes partdir once everything is done
+    """
+    if kwargs.get('release', DEFAULT_RELEASE) != 'dr4':
+        raise ValueError('--bulk is only available for Gaia DR4 (-r dr4)')
+    xpids = list(dict.fromkeys(int(xid) for xid in xpids))
+    if not xpids:
+        raise ValueError('No source IDs given')
+    kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
+    wave, kwargs['sampling'] = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False),
+                                            kwargs['xp'], 'dr4')
+    os.makedirs(partdir, exist_ok=True)
+    options = dict(sampling=None if wave is None else wave.tolist(), truncate=bool(kwargs.get('truncate')),
+                   uncalibrated=bool(kwargs.get('uncalibrated')), xp=kwargs['xp'])
+    optfile = os.path.join(partdir, 'options.json')
+    if os.path.exists(optfile):
+        with open(optfile) as f:
+            if json.load(f) != options:
+                raise ValueError(f'{partdir} holds spectra made with other options (-s, -t, -u or -x): '
+                                 f'run with the same options to resume, or delete it to start again')
+    else:
+        with open(optfile, 'w') as f:
+            json.dump(options, f)
+    wanted = np.sort(np.array(xpids, dtype=np.int64))
+    archive = Archive(retries=retries, delay=RETRY_DELAY if retry_delay is None else retry_delay)
+    oldtimeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(timeout)
+    try:
+        urls = archive.retry(bulk_files, 'Listing the bulk files')
+
+        def part(url: str) -> str:
+            return os.path.join(partdir, os.path.basename(url))
+
+        def work(url: str):
+            name = os.path.basename(url)
+            low, high = archive.retry(lambda: bulk_range(url), f'Reading the footer of {name}')
+            ids = wanted[(wanted >= low) & (wanted <= high)].tolist()
+            res, samplings, failed = [], [], {}
+            if ids:
+                coeffs = archive.retry(lambda: bulk_rows(url, ids), f'Download of {name}')
+                if len(coeffs):
+                    res, samplings, failed = _calibrate_rows(coeffs, **kwargs)
+            if samplings and wave is None:  # GaiaXPy's default sampling, needed to resume
+                np.save(os.path.join(partdir, 'sampling.npy'), np.asarray(samplings[0], dtype=float))
+            done = pd.concat(res + [pd.DataFrame({'source_id': list(failed), 'reason': list(failed.values())})],
+                             ignore_index=True)
+            done.to_parquet(part(url) + '.tmp')
+            os.replace(part(url) + '.tmp', part(url))  # only complete results count as done
+
+        todo = [url for url in urls if not os.path.exists(part(url))]
+        log.info(f'{len(xpids)} sources, {len(urls) - len(todo)} of {len(urls)} bulk files already done, '
+                 f'using {workers} workers')
+        unfinished = 0
+        with redirect_stdout(StringIO()), \
+                tqdm(total=len(todo), desc='Reading bulk files', unit='file', file=sys.stderr) as pbar, \
+                ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(work, url) for url in todo]
+            try:
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except ArchiveError as e:
+                        unfinished += 1
+                        log.error(str(e))
+                    pbar.update()
+            except KeyboardInterrupt:
+                archive.stop.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+    finally:
+        socket.setdefaulttimeout(oldtimeout)
+    parts = [pd.read_parquet(part(url)) for url in urls if os.path.exists(part(url))]
+    done = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=['source_id', 'reason'])
+    spectra = done[done.reason.isna()] if 'reason' in done else done
+    failed = {int(xid): reason for xid, reason in zip(done.source_id, done.reason) if isinstance(reason, str)}
+    if wave is None and os.path.exists(os.path.join(partdir, 'sampling.npy')):
+        wave = np.load(os.path.join(partdir, 'sampling.npy'))
+    res = [spectra[['source_id', 'flux', 'flux_error']]] if len(spectra) else []
+    return _assemble(res, [wave] if wave is not None else [], failed, wave, xpids,
+                     DOWNLOAD_FAILED if unfinished else NO_XP)
 
 
 def output_names(fname: str) -> Tuple[str, str, str]:
@@ -535,15 +680,34 @@ def read_ids(values: pd.Series, release: str = DEFAULT_RELEASE) -> pd.Series:
     return pd.Series([parse(value) for value in values], index=values.index, dtype='Int64')
 
 
+def output_size(nsources: int, npoints: int, outputstyle: Optional[str] = None) -> int:
+    """Rough size [bytes] of the outputs: the full and cut csvs, and the per-object files"""
+    size = nsources * npoints * 2 * 2 * CSV_BYTES
+    if outputstyle:
+        size += nsources * (npoints * FILE_BYTES[outputstyle] + FILE_OVERHEAD)
+    return size
+
+
+def read_input(fname: str, idcolname: str = 'source_id', header_only: bool = False) -> pd.DataFrame:
+    """The input csv (source IDs as strings: floats would lose digits of 19 digit IDs) or VOTable"""
+    if fname.lower().endswith(VOTABLE_EXTENSIONS):
+        df = Table.read(fname, format='votable').to_pandas()
+        if idcolname in df:
+            df[idcolname] = df[idcolname].astype('string')
+        return df
+    return pd.read_csv(fname, dtype={idcolname: str}, nrows=0 if header_only else None)
+
+
 def validate_inputs(fname: str, idcolname: str = 'source_id', namecol: Optional[str] = None,
                     outputstyle: Optional[str] = None, sampling: Optional[np.ndarray] = None,
                     uncalibrated: bool = False, xp: Optional[str] = None, release: str = DEFAULT_RELEASE):
-    """Checks the input csv and options before anything is downloaded, raising a ValueError or OSError if wrong"""
+    """Checks the input file and options before anything is downloaded, raising a ValueError or OSError if wrong"""
     if not os.path.isfile(fname):
         raise FileNotFoundError(f'Input file {fname} not found')
-    if os.path.splitext(fname)[1].lower() != '.csv':
-        raise ValueError(f'Input file {fname} must be a csv (comma separated values) file ending .csv')
-    columns = list(pd.read_csv(fname, nrows=0).columns)
+    if not fname.lower().endswith(('.csv',) + VOTABLE_EXTENSIONS):
+        raise ValueError(f'Input file {fname} must be a csv (comma separated values) file ending .csv, '
+                         f'or a VOTable ending {" or ".join(VOTABLE_EXTENSIONS)}')
+    columns = list(read_input(fname, idcolname, header_only=True).columns)
     for column, flag in ((idcolname, '-i'), (namecol, '-n')):
         if column is not None and column not in columns:
             raise ValueError(f'Column {column!r} not found in {fname}, which has the columns {columns}; '
@@ -640,10 +804,13 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
                     kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs.get('xp', None),
                     release)
     kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
+    bulk = kwargs.pop('bulk', False)
+    if bulk and release != 'dr4':
+        raise ValueError('--bulk is only available for Gaia DR4 (-r dr4)')
     kwargs['username'], kwargs['password'] = get_credentials(kwargs.get('username', None),
                                                              kwargs.get('password', None),
-                                                             kwargs.pop('anonymous', False))
-    df = pd.read_csv(fname, dtype={idcolname: str})  # as strings, floats would lose digits of 19 digit IDs
+                                                             kwargs.pop('anonymous', False) or bulk)
+    df = read_input(fname, idcolname)
     ids = read_ids(df[idcolname], release)
     invalid = {'' if pd.isna(value) else str(value): INVALID_ID for value in df[idcolname][ids.isna()]}
     if invalid:
@@ -658,7 +825,19 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     df[idcolname] = ids
     if ids.isna().all():
         raise ValueError(f'No valid Gaia {release.upper()} source IDs in column {idcolname!r} of {fname}')
-    stackdf, wave, failed = download_xp(ids.dropna().tolist(), **kwargs)
+    wave, _ = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs['xp'], release)
+    size = output_size(int(ids.notna().sum()), DEFAULT_POINTS[release] if wave is None else len(wave),
+                       kwargs.get('outputstyle', None))
+    free = shutil.disk_usage(os.path.dirname(fname)).free
+    log.info(f'The outputs will take up to about {size / 1e9:.1f} GB ({free / 1e9:.0f} GB free)')
+    if size > free:
+        raise OSError(f'The outputs need about {size / 1e9:.1f} GB but only {free / 1e9:.1f} GB is free: '
+                      f'free some space, use fewer wavelengths (-s) or leave out the per-object files (-o)')
+    partdir = os.path.splitext(fname)[0] + '_XP_bulk'
+    if bulk:
+        stackdf, wave, failed = download_bulk(ids.dropna().tolist(), partdir, **kwargs)
+    else:
+        stackdf, wave, failed = download_xp(ids.dropna().tolist(), **kwargs)
     stackdf = stackdf.astype({'source_id': 'Int64'}).rename(columns={'source_id': idcolname})
     combdf = pd.merge(df, stackdf, on=idcolname, how='left')
     failed = {**failed, **invalid}
@@ -674,7 +853,10 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     combdf.attrs['incomplete'] = sum(reason in INCOMPLETE for reason in reasons)
     if combdf.attrs['incomplete']:
         log.error(f'{combdf.attrs["incomplete"]} sources could not be downloaded, try them again later with '
-                  f'-f {output_names(fname)[2]} (the reason column says which)')
+                  + ('the same command (it resumes)' if bulk else
+                     f'-f {output_names(fname)[2]} (the reason column says which)'))
+    elif bulk:
+        shutil.rmtree(partdir)  # everything is saved, the per-file results are no longer needed
     return combdf
 
 

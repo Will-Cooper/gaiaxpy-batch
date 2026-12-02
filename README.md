@@ -75,8 +75,9 @@ python -m pip install --no-deps .
 ```
 
 ## Your list of sources
-The input is a csv (comma separated values) file with a column of Gaia source IDs, called `source_id`
-(or any name, given with `-i`), and any other columns you like, which are kept in the outputs:
+The input is a csv (comma separated values) file, or a VOTable (`.vot` or `.xml`, as the Gaia archive and TOPCAT
+save them), with a column of Gaia source IDs, called `source_id` (or any name, given with `-i`), and any other
+columns you like, which are kept in the outputs:
 ```csv
 source_id,shortname
 138877256416618112,alice
@@ -107,6 +108,16 @@ Without logging in (`-a`), the archive allows only 50 source IDs per request.
 Logged in, it allows 5000, so long lists download much faster
 (see the archive's [user quotas](https://www.cosmos.esa.int/web/gaia-users/archive/collaborate#GaiaArchiveUserQuotas)).
 Accounts are free: [register here](https://www.cosmos.esa.int/web/gaia-users/register).
+The archive's other limits, which the defaults follow:
+
+| Limit | Anonymous | Logged in |
+|---|---|---|
+| source IDs per request (`-c`) | 50 | 5000 |
+| requests at the same time (`-w`) | 100, shared by all anonymous users | 5 |
+| requests waiting in the queue | 50, shared by all anonymous users | 50 |
+
+When the archive is busy (e.g. just after a data release) the shared anonymous limits fill up and requests are
+refused with `HTTP 429`: log in.
 
 Without `-a`, the script asks for your username and password.
 To avoid typing the username (or to run it without a terminal, e.g. overnight with `nohup`), set it first:
@@ -154,8 +165,31 @@ df = batch('mysourceids.csv', sampling=np.linspace(600, 1050, 120), outputstyle=
 # df is your table with flux and flux_error arrays added
 ```
 
+## Long lists: the bulk files (`--bulk`)
+The archive also publishes the DR4 XP spectra as
+[bulk files](https://cdn.gea.esac.esa.int/?prefix=Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/data/):
+139 567 parquet files of about 13 000 sources each (21 TB in all), in order of source ID.
+With `--bulk`, the script reads the spectra from these instead of asking the archive for them:
+```bash
+gaiaxpy-batch -f mysourceids.vot --bulk -s linspace 600 1050 120
+```
+* It reads the end of each file first (a few kB) and skips the files without any of your sources.
+  The others are downloaded into memory (about 150 MB per worker, `-w`), your rows are kept, and the rest is
+  discarded: **nothing from the bulk files is saved to disk**.
+* The spectra are the same as those the archive gives (checked: identical fluxes, errors equal to 1 part in 10<sup>7</sup>).
+* No login is needed; `-c` does not apply.
+* **When to use it.** Sources with XP spectra are spread evenly through the files, so a list of more than about
+  100 000 sources needs most of the 21 TB to be streamed. At 50 MB/s per worker that is a day or more with
+  four workers. Use it when the archive is too slow or refuses requests (as just after a data release), or for
+  lists of hundreds of thousands to millions of sources; otherwise the archive is quicker.
+* **It resumes.** The results of each bulk file are kept in `mysourceids_XP_bulk/` next to the input, so if it
+  stops (Ctrl-C, a lost connection), running the same command again carries on where it was. A file that failed
+  every retry is tried again. The folder is deleted once everything is saved. Changing `-s`, `-t`, `-u` or `-x`
+  in between is refused, as the spectra would not match: use the same options, or delete the folder to start again.
+* Only Gaia DR4 (`-r dr4`, the default) has these files.
+
 ## What you get
-For an input `mysourceids.csv`, next to it:
+For an input `mysourceids.csv` (or `.vot`), next to it:
 
 | File | Contents |
 |---|---|
@@ -163,6 +197,12 @@ For an input `mysourceids.csv`, next to it:
 | `mysourceids_XP_spectra_cut.csv` | the same, only the rows with spectra |
 | `mysourceids_XP_spectra_failed.csv` | the sources without spectra, and why (only if there are any) |
 | `outputspectra/<name>.fits` or `.txt` | with `-o`: wavelength, flux and flux error, one file per object |
+
+* `outputspectra/` is made if it does not exist. Files in it with the same names are overwritten.
+* **Disk space.** Before downloading, the script prints how much space the outputs will take, and stops if there is
+  not enough. As a guide, per source: about 3.8 kB in each csv at 120 wavelengths (`-s linspace 600 1050 120`)
+  or 22 kB at the default 685, plus about 11 kB (120) or 25 kB (685) per fits file. For 1.7 million sources at
+  120 wavelengths that is about 13 GB of csvs and 19 GB of fits files.
 
 * **Wavelengths** are in nm. By default, calibrated spectra are sampled from 336 to 1020 nm in 2 nm (DR3) or
   1 nm (DR4) steps (GaiaXPy's default), and uncalibrated ones at GaiaXPy's pseudo-wavelengths 0 to 60, kept within
@@ -197,6 +237,19 @@ The `reason` column of the failed csv is one of:
 | `download failed` | the archive failed every retry | try again later with the failed csv as input |
 | `not attempted` | the script stopped (the archive seemed down, or Ctrl-C) | try again later with the failed csv as input |
 
+### When some sources fail
+A failure never loses more than it has to:
+* Sources without an XP spectrum are simply missing from the archive's answer; only they are listed as
+  `no XP spectrum`, the rest of the request is kept.
+* If GaiaXPy cannot calibrate some of the spectra of a request (say 5 of 5000), the downloaded spectra are split
+  in halves and calibrated again, without downloading them again, until only those 5 are left as
+  `calibration failed`.
+* If the archive rejects a request as bad (HTTP 4xx), it is split in halves and sent again, down to the source
+  that caused it. If it says the request has too many source IDs, all requests are made that size.
+* Only when the archive fails a whole request on every retry (HTTP 5xx, time-outs, dropped connections) are all
+  its sources listed as `download failed`. With `--bulk`, the same applies to a whole bulk file: running the same
+  command again tries it again.
+
 Loading a fits spectrum in Python:
 ```python
 from astropy.table import Table
@@ -219,6 +272,7 @@ gaiaxpy-batch -f FILE [options]
 | `-t`, `--truncate` | use only the basis functions GaiaXPy recommends: smoother, less noisy spectra |
 | `-u`, `--uncalibrated` | the uncalibrated BP or RP spectrum (`gaiaxpy.convert`) instead of the calibrated one (`gaiaxpy.calibrate`) |
 | `-x BP` or `-x RP`, `--xp` | with `-u`, which band (default RP) |
+| `--bulk` | read the spectra from the DR4 bulk files instead (see [Long lists](#long-lists-the-bulk-files---bulk)) |
 | `-a`, `--anonymous` | don't log in (50 sources per request) |
 | `-c N`, `--chunksize` | source IDs per request (default 50 anonymous, 1000 logged in; the archive allows up to 50 and 5000) |
 | `-w N`, `--workers` | requests at the same time (default 4, at most 5 logged in) |
@@ -239,6 +293,9 @@ and 2 if nothing could be downloaded or the input is wrong, for use in scripts.
   if three requests in a row fail every retry, the script stops, saves what it has, and lists the rest as
   `not attempted`. Try again later with the failed csv as the input. The website
   ([gea.esac.esa.int/archive](https://gea.esac.esa.int/archive/)) shows whether the archive is up.
+* **`RemoteDisconnected: Remote end closed connection without response`, `HTTP 429`, or minutes per source.**
+  The archive is overloaded, as on the day of a data release. Log in (anonymous users share one queue), try again
+  later, or use `--bulk`.
 * **`HTTP Status 401 - Unauthorized: Credentials expiration`.** The archive ends logins after about 30 minutes;
   the script logs in again by itself. No need to do anything.
 * **`Could not log in to the Gaia archive`.** Check the username and password (on the archive website), or the
@@ -263,9 +320,8 @@ This script downloads the XP spectra (as the coefficients of basis functions) it
 exactly as GaiaXPy does, in parallel requests within the archive's limits, with the retries described in
 [Troubleshooting](#troubleshooting), and hands them to GaiaXPy to calibrate or convert, so the spectra are GaiaXPy's own.
 
-For millions of sources, downloading the archive's
-[bulk XP files](https://cdn.gea.esac.esa.int/Gaia/gdr3/Spectroscopy/xp_continuous_mean_spectrum/)
-and giving them to GaiaXPy locally is quicker.
+For hundreds of thousands of sources or more, `--bulk` reads the archive's bulk XP files instead
+(see [Long lists](#long-lists-the-bulk-files---bulk)).
 
 More about the GaiaXPy functions used:
 [calibrate tutorial](https://gaia-dpci.github.io/GaiaXPy-website/tutorials/Calibrator%20tutorial.html),

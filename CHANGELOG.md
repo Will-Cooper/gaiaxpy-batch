@@ -4,6 +4,13 @@
 For GaiaXPy 3.0.0 and Gaia DR4.
 
 ### Added
+- `--bulk`: reads the DR4 spectra from the archive's bulk parquet files (139 567 files, 21 TB) instead of asking
+  the archive, for long lists or when the archive is overloaded. Files without any of the sources are skipped from
+  their footers, the others are streamed through memory (nothing from them is saved to disk), and the results of
+  each file are kept in `<input>_XP_bulk/` so that running the same command again resumes.
+- VOTable input (`.vot`, `.xml`) as well as csv.
+- Before downloading, the size of the outputs is estimated and printed, and the run stops if the disk does not
+  have room for them.
 - `-r`/`--release dr3|dr4`: the Gaia data release of the spectra (default `dr4`, so
   **breaking**: `-r dr3` gives the DR3 spectra of earlier versions). DR4 mean spectra are downloaded
   as GaiaXPy 3 does (`MEAN_SPECTRUM_XP`), and calibrated or converted with the DR4 models.
@@ -11,6 +18,8 @@ For GaiaXPy 3.0.0 and Gaia DR4.
 - `examples/find_ids.adql` queries DR4 (`gaiadr4.xp_summary`).
 
 ### Changed
+- `pyarrow` is a direct dependency (it already came with GaiaXPy 3).
+- When no source has a spectrum, the error counts every source, not only those with a recorded reason.
 - Needs GaiaXPy 3 (`gaiaxpy>=3,<4`): 2.2.0 removed `gaiaxpy.core.server.data_release`, which this script imported.
   The archive server and retrieval types are now set here, not imported from GaiaXPy's internals.
 - **Breaking** for DR3 users too: uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60 pseudo-wavelength grid inside the
