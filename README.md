@@ -234,7 +234,7 @@ The `reason` column of the failed csv is one of:
 | `no BP spectrum` / `no RP spectrum` | with `-u`, the source has only the other band | try the other band (`-x`), or calibrated spectra |
 | `invalid source ID` | the row has no usable source ID | correct the input |
 | `calibration failed` | GaiaXPy could not use the downloaded spectrum | rare, check the source in the archive |
-| `download failed` | the archive failed every retry | try again later with the failed csv as input |
+| `download failed` | the archive failed every retry | try again later with the failed csv as input (with `--bulk`: the same command, which resumes) |
 | `not attempted` | the script stopped (the archive seemed down, or Ctrl-C) | try again later with the failed csv as input |
 
 ### When some sources fail
