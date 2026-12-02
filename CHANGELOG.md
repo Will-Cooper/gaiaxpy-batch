@@ -11,7 +11,7 @@ For GaiaXPy 3.0.0 and Gaia DR4.
 ### Changed
 - Needs GaiaXPy 3 (`gaiaxpy>=3,<4`): 2.2.0 removed `gaiaxpy.core.server.data_release`, which this script imported.
   The archive server and retrieval types are now set here, not imported from GaiaXPy's internals.
-- Uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60 pseudo-wavelength grid inside the
+- **Breaking** for DR3 users too: uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60 pseudo-wavelength grid inside the
   band's range (GaiaXPy 3 no longer extrapolates the dispersion relation), and a `-u` sampling outside the
   dispersion relation is an error.
 - IDs named for the other release (e.g. `Gaia DR3 123` with `-r dr4`) are invalid source IDs.
