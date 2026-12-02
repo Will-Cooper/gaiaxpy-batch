@@ -28,6 +28,7 @@ dev = ["pytest", "pytest-cov", "ruff"]
 
 [project.scripts]
 gaiaxpy-batch = "gaiaxpy_batch:main"
+gaiaxpy-unpack = "gaiaxpy_batch:unpack_main"
 
 [project.urls]
 Homepage = "https://github.com/Will-Cooper/gaiaxpy-batch"

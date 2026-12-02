@@ -725,6 +725,30 @@ def test_table(archive, tmp_path, table):
     assert np.allclose(flux, np.vstack(combdf.flux.dropna().to_numpy()), rtol=1e-6)
 
 
+@pytest.mark.parametrize('table', ['parquet', 'fits'])
+def test_unpack(archive, tmp_path, table):
+    direct, packed = tmp_path / 'direct', tmp_path / 'packed'
+    for folder in (direct, packed):
+        folder.mkdir()
+        (folder / 'ids.csv').write_text('source_id,name\n1,a\n2,\n850,c\n')
+    gb.batch(str(direct / 'ids.csv'), anonymous=True, outputstyle='fits', namecol='name')
+    gb.batch(str(packed / 'ids.csv'), anonymous=True, table=table)
+    gb.unpack_main(['-f', str(packed / f'ids_XP_spectra.{table}'), '-n', 'name'])
+    files = sorted(os.listdir(direct / 'outputspectra'))
+    assert files == sorted(os.listdir(packed / 'outputspectra')) == ['GaiaDR4_2.fits', 'a.fits']
+    for name in files:  # the same files as gaiaxpy-batch -o fits, to float32 precision
+        a, b = (fits.getdata(str(folder / 'outputspectra' / name), 1) for folder in (direct, packed))
+        assert np.array_equal(a['wave'], b['wave']) and np.allclose(a['flux'], b['flux'], rtol=1e-6)
+        ha, hb = (fits.getheader(str(folder / 'outputspectra' / name), 1) for folder in (direct, packed))
+        assert all(ha[key] == hb[key] for key in ('SOURCEID', 'OBJECT', 'XPMODE', 'RELEASE', 'TUNIT2'))
+    gb.unpack(str(packed / f'ids_XP_spectra.{table}'), 'txt')
+    assert os.path.exists(packed / 'outputspectra' / 'GaiaDR4_1.txt')
+    with pytest.raises(SystemExit):
+        gb.unpack_main(['-f', str(packed / 'ids.csv')])  # not a table
+    with pytest.raises(SystemExit):
+        gb.unpack_main(['-f', str(packed / f'ids_XP_spectra.{table}'), '-n', 'nosuch'])
+
+
 def test_table_uncalibrated_fits(archive, tmp_path):
     fname = tmp_path / 'ids.csv'
     fname.write_text('source_id\n1\n')

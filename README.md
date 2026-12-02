@@ -1,6 +1,6 @@
 # GaiaXPy - Batch
 Download the Gaia DR4 (or DR3) BP/RP ("XP") spectra of a list of sources, however long, and save them as
-csv tables and, if you like, one fits or txt file per object.
+csv tables and, if you like, one FITS or txt file per object.
 You give it a csv file of Gaia source IDs; it fetches the spectra from the
 [Gaia archive](https://gea.esac.esa.int/archive/) and turns them into flux against wavelength with
 [GaiaXPy](https://github.com/gaia-dpci/GaiaXPy), the official Gaia tool for XP spectra.
@@ -21,7 +21,7 @@ Contents:
 These steps assume no Python set up at all; skip any you have done before.
 Type the commands into a terminal (on Windows, the "Miniforge Prompt" installed in step 1).
 
-1. **Install conda** (a manager for Python and its packages), using [Miniforge](https://github.com/conda-forge/miniforge).
+1. **Install conda** (a manager for Python and its packages) with [Miniforge](https://github.com/conda-forge/miniforge).
    On Linux or macOS:
    ```bash
    curl -L -O "https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-$(uname)-$(uname -m).sh"
@@ -135,7 +135,7 @@ Calibrated spectra on the default wavelength grid, only as csv tables:
 ```bash
 gaiaxpy-batch -f mysourceids.csv
 ```
-One fits file per object, named from the `shortname` column:
+One FITS file per object, named from the `shortname` column:
 ```bash
 gaiaxpy-batch -f mysourceids.csv -n shortname -o fits
 ```
@@ -198,25 +198,24 @@ For an input `mysourceids.csv` (or `.vot`), next to it:
 | `mysourceids_XP_spectra_failed.csv` | the sources without spectra, and why (only if there are any) |
 | `outputspectra/<name>.fits` or `.txt` | with `-o`: wavelength, flux and flux error, one file per object |
 
-* `outputspectra/` is made if it does not exist. Files in it with the same names are overwritten.
+* `outputspectra/` is created if it does not exist. Files in it with the same names are overwritten.
 * **Disk space.** Before downloading, the script prints how much space the outputs will take, and stops if there is
   not enough. As a guide, per source: about 3.8 kB in each csv at 120 wavelengths (`-s linspace 600 1050 120`)
-  or 22 kB at the default 685, plus about 11 kB (120) or 25 kB (685) per fits file. For 1.7 million sources at
-  120 wavelengths that is about 13 GB of csvs and 19 GB of fits files, or about 1.6 GB with `--table`.
-
+  or 22 kB at the default 685, plus about 11 kB (120) or 25 kB (685) per FITS file. For 1.7 million sources at
+  120 wavelengths that is about 13 GB of csvs and 19 GB of FITS files, or about 1.6 GB with `--table`.
 * **Wavelengths** are in nm. By default, calibrated spectra are sampled from 336 to 1020 nm in 2 nm (DR3) or
   1 nm (DR4) steps (GaiaXPy's default), and uncalibrated ones at GaiaXPy's pseudo-wavelengths 0 to 60, kept within
   the band's range (about 330-643 nm for BP and 635-1020 nm for RP) and converted to nm.
 * **Fluxes** are in W m<sup>-2</sup> nm<sup>-1</sup> (calibrated) or electron s<sup>-1</sup> (uncalibrated, `-u`).
-  `electron/s` is not a standard FITS unit, so astropy warns when reading it.
+  `electron/s` is not a standard FITS unit, so astropy warns when you read it.
 * **Partial spectra:** a calibrated spectrum is NaN (not a number) where a band is missing, e.g. below about 640 nm
   (roughly 44 per cent of the default grid) for a source with only an RP spectrum, which is common for very red
   sources such as ultracool dwarfs. These still count as successes; the script warns how many there are.
   **Check for NaNs before integrating or fitting a spectrum** (e.g. `numpy.isfinite(flux)`), or functions such as
   `numpy.trapezoid` will return NaN.
-* The wiggles in XP spectra are real: they come from the functions the spectra are made of, and are strongest in
+* The wiggles in XP spectra are real: they come from the functions the spectra are made of. They are strongest in
   faint sources and at the blue end. Truncation (`-t`) smooths them.
-* The fits files have the header keywords `SOURCEID`, `OBJECT`, `XPMODE` (calibrate, or convert BP/RP) and
+* The FITS files have the header keywords `SOURCEID`, `OBJECT`, `XPMODE` (calibrate, or convert BP/RP) and
   `GAIAXPY` (its version). The txt files have a one line header.
 * The csv `flux` and `flux_error` columns are arrays written as text; to read them back:
   ```python
@@ -259,7 +258,7 @@ one row per source, with your columns and `flux` and `flux_error` as array colum
 * `flux` and `flux_error` are float32, which keeps about 7 significant digits: far finer than the spectra's own
   uncertainties (about 1 per cent), so nothing is lost. (float16 cannot hold fluxes as small as 10<sup>-17</sup>.)
   Source IDs stay 64 bit integers, as they have up to 19 digits.
-* The fits table is a single `SPECTRA` extension (not one extension per object, which would be far slower), with
+* The FITS table is a single `SPECTRA` extension (not one extension per object, which would be far slower), with
   the wavelengths in a `WAVELENGTH` extension; the parquet table keeps the wavelengths in its metadata.
   Both also record the release, the GaiaXPy version and the flux unit. TOPCAT opens both.
 
@@ -278,7 +277,18 @@ with fits.open('mysourceids_XP_spectra.fits') as hdus:
     spectra = hdus['SPECTRA'].data  # spectra['source_id'], spectra['flux'][i], ...
 ```
 
-Loading a fits spectrum in Python:
+#### Unpacking a table into one file per source (`gaiaxpy-unpack`)
+If you want separate files after all, `gaiaxpy-unpack` turns a table into one FITS (or txt) file per source, in
+`outputspectra/` next to the table. The files are the same as those `gaiaxpy-batch -o fits` writes (to float32
+precision), so you can keep only the small table and unpack the sources you need later, or all of them:
+```bash
+gaiaxpy-unpack -f mysourceids_XP_spectra.parquet              # GaiaDR4_<source_id>.fits
+gaiaxpy-unpack -f mysourceids_XP_spectra.fits -n name -o txt    # <name>.txt, from your name column
+```
+It reads the release, the flux unit and the calibration mode from the table, and like `gaiaxpy-batch` it checks
+there is space on the disk first (about 11 kB per source at 120 wavelengths, 25 kB at 685).
+
+Loading a FITS spectrum in Python:
 ```python
 from astropy.table import Table
 t = Table.read('examples/outputspectra/example_1.fits')
@@ -302,7 +312,7 @@ gaiaxpy-batch -f FILE [options]
 | `-u`, `--uncalibrated` | the uncalibrated BP or RP spectrum (`gaiaxpy.convert`) instead of the calibrated one (`gaiaxpy.calibrate`) |
 | `-x BP` or `-x RP`, `--xp` | with `-u`, which band (default RP) |
 | `--bulk` | read the spectra from the DR4 bulk files instead (see [Long lists](#long-lists-the-bulk-files---bulk)) |
-| `-a`, `--anonymous` | don't log in (50 sources per request) |
+| `-a`, `--anonymous` | do not log in (50 sources per request) |
 | `-c N`, `--chunksize` | source IDs per request (default 50 anonymous, 1000 logged in; the archive allows up to 50 and 5000) |
 | `-w N`, `--workers` | requests at the same time (default 4, at most 5 logged in) |
 | `--retries N` | how often to retry a request the archive failed (default 3) |
@@ -327,8 +337,8 @@ and 2 if nothing could be downloaded or the input is wrong, for use in scripts.
   later, or use `--bulk`.
 * **`HTTP Status 401 - Unauthorized: Credentials expiration`.** The archive ends logins after about 30 minutes;
   the script logs in again by itself. No need to do anything.
-* **`Could not log in to the Gaia archive`.** Check the username and password (on the archive website), or the
-  archive is down.
+* **`Could not log in to the Gaia archive`.** Either the username or password is wrong (check them on the archive
+  website), or the archive is down.
 * **Stopping it.** Ctrl-C stops new requests, waits for those in progress, and saves what has finished;
   a second Ctrl-C quits straight away, without saving.
 * **`Column 'source_id' not found`.** Give the name of your source ID column with `-i`.

@@ -64,6 +64,7 @@ BULK_CDN = 'https://cdn.gea.esac.esa.int/'
 BULK_LISTING = 'https://gaia-dr4.eu-1.cdn77-storage.com/'  # the listing service behind the CDN's file browser
 BULK_PREFIX = 'Gaia/gdr4/Spectroscopy/XpContinuousMeanSpectrum/data/'
 VOTABLE_EXTENSIONS = ('.vot', '.xml')
+TABLE_KEYS = {'release': 'RELEASE', 'gaiaxpy': 'GAIAXPY', 'flux_unit': 'FLUXUNIT', 'xpmode': 'XPMODE'}  # fits keys
 
 ID_PATTERN = re.compile(r'^\s*(?:Gaia\s*)?(?:(DR\d)\s*)?(\d{1,19})\s*$', re.IGNORECASE)  # 123 or Gaia DR4 123
 UNSAFE_PATTERN = re.compile(r'[^\w.+-]+')  # characters replaced by _ in file names
@@ -694,6 +695,15 @@ def output_size(nsources: int, npoints: int, outputstyle: Optional[str] = None, 
     return size
 
 
+def check_space(size: int, directory: str):
+    """Logs the size [bytes] the outputs will take, and raises an OSError if directory's disk lacks the space"""
+    free = shutil.disk_usage(directory).free
+    log.info(f'The outputs will take up to about {size / 1e9:.1f} GB ({free / 1e9:.0f} GB free)')
+    if size > free:
+        raise OSError(f'The outputs need about {size / 1e9:.1f} GB but only {free / 1e9:.1f} GB is free: '
+                      f'free some space, use fewer wavelengths (-s) or leave out the per-object files (-o)')
+
+
 def read_input(fname: str, idcolname: str = 'source_id', header_only: bool = False) -> pd.DataFrame:
     """The input csv (source IDs as strings: floats would lose digits of 19 digit IDs) or VOTable"""
     if fname.lower().endswith(VOTABLE_EXTENSIONS):
@@ -776,7 +786,7 @@ def save_table(df: pd.DataFrame, fname: str, wave: np.ndarray, fmt: str, release
     spectra = fits.table_to_hdu(t)
     spectra.name = 'SPECTRA'
     for key, value in meta.items():
-        spectra.header[key[:8].upper()] = value
+        spectra.header[TABLE_KEYS[key]] = value
     if uncalibrated:
         for i, col in enumerate(spectra.columns, 1):
             if col.name in ('flux', 'flux_error'):
@@ -784,6 +794,70 @@ def save_table(df: pd.DataFrame, fname: str, wave: np.ndarray, fmt: str, release
     wavelength = fits.ImageHDU(np.asarray(wave, dtype=float), name='WAVELENGTH')
     wavelength.header['BUNIT'] = 'nm'
     fits.HDUList([fits.PrimaryHDU(), spectra, wavelength]).writeto(fname, overwrite=True)
+
+
+def read_table(fname: str) -> Tuple[pd.DataFrame, np.ndarray, Dict[str, str]]:
+    """
+    Reads a table written by save_table: (the input columns with flux and flux_error arrays, the wavelengths [nm],
+    its metadata: release, gaiaxpy, flux_unit, xpmode)
+    """
+    if fname.lower().endswith('.parquet'):
+        meta = {key.decode(): value.decode() for key, value in pq.read_schema(fname).metadata.items()}
+        if 'wavelength' not in meta:
+            raise ValueError(f'{fname} is not a table written by gaiaxpy-batch --table (no wavelength metadata)')
+        return pd.read_parquet(fname), np.array(json.loads(meta.pop('wavelength'))), meta
+    if not fname.lower().endswith('.fits'):
+        raise ValueError(f'{fname} must be a parquet or fits table written by gaiaxpy-batch --table')
+    with fits.open(fname) as hdus:
+        if 'SPECTRA' not in hdus or 'WAVELENGTH' not in hdus:
+            raise ValueError(f'{fname} is not a table written by gaiaxpy-batch --table '
+                             f'(no SPECTRA and WAVELENGTH extensions)')
+        data, header = hdus['SPECTRA'].data, hdus['SPECTRA'].header
+        wave = np.array(hdus['WAVELENGTH'].data, dtype=float)
+        df = Table(data)[[name for name in data.names if name not in ('flux', 'flux_error')]].to_pandas()
+        df['flux'], df['flux_error'] = list(np.array(data['flux'])), list(np.array(data['flux_error']))
+    meta = {key: str(header[fitskey]) for key, fitskey in TABLE_KEYS.items()}
+    return df, wave, meta
+
+
+def unpack(fname: str, outputstyle: str = 'fits', idcolname: str = 'source_id', namecol: Optional[str] = None):
+    """Saves one fits or txt file per source of a gaiaxpy-batch --table file, in outputspectra/ next to it"""
+    fname = os.path.abspath(fname)
+    if not os.path.isfile(fname):
+        raise FileNotFoundError(f'Table {fname} not found')
+    df, wave, meta = read_table(fname)
+    for column, flag in ((idcolname, '-i'), (namecol, '-n')):
+        if column is not None and column not in df:
+            raise ValueError(f'Column {column!r} not found in {fname}, which has the columns {list(df.columns)}; '
+                             f'choose the column with {flag}')
+    fpath = os.path.join(os.path.dirname(fname), 'outputspectra')
+    check_space(len(df) * (len(wave) * FILE_BYTES[outputstyle] + FILE_OVERHEAD), os.path.dirname(fname))
+    xpmode = meta['xpmode'].split()
+    save_objects(df, wave, fpath, outputstyle, idcolname, namecol, meta['release'].split()[-1].lower(),
+                 xpmode[0] == 'convert', xpmode[-1])
+    log.info(f'Saved {len(df)} spectra to {fpath}')
+
+
+def unpack_main(argv: Optional[List[str]] = None):
+    """Command line entry point of gaiaxpy-unpack. Exits with status 2 if the inputs are wrong"""
+    parser = argparse.ArgumentParser(description='Saves one fits or txt file per source (in outputspectra/ next to '
+                                                 'the table) from a table written by gaiaxpy-batch --table')
+    parser.add_argument('-f', '--filename', required=True, help='The parquet or fits table')
+    parser.add_argument('-o', '--outputstyle', choices=('fits', 'txt'), default='fits',
+                        help='Format of the per-object files (default: fits)')
+    parser.add_argument('-i', '--idcolname', default='source_id', help='Name of the source ID column')
+    parser.add_argument('-n', '--namecol', help='Column of object names for the file names '
+                                                '(default: Gaia<release>_<source_id>)')
+    args = parser.parse_args(argv)
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(ConsoleFormatter())
+    log.handlers, log.propagate = [handler], False
+    log.setLevel('INFO')
+    try:
+        unpack(args.filename, args.outputstyle, args.idcolname, args.namecol)
+    except (OSError, ValueError) as e:
+        log.error(str(e))
+        sys.exit(2)
 
 
 def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[Union[int, str], str]] = None,
@@ -816,11 +890,22 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
     elif os.path.exists(fnamefail):
         os.remove(fnamefail)
 
-    if outputstyle is None:
-        return
+    if outputstyle is not None:
+        save_objects(dfcut, wave, fpath, outputstyle, idcolname, namecol, kwargs.get('release', DEFAULT_RELEASE),
+                     uncalibrated, kwargs.get('xp', 'RP'))
+
+
+def save_objects(df: pd.DataFrame, wave: np.ndarray, fpath: str, outputstyle: str = 'fits',
+                 idcolname: str = 'source_id', namecol: Optional[str] = None, release: str = DEFAULT_RELEASE,
+                 uncalibrated: bool = False, xp: str = 'RP'):
+    """
+    Saves one fits or txt file per source of df (with flux and flux_error) in fpath, named from namecol or
+    Gaia<RELEASE>_<source_id>; a source listed twice is saved once
+    """
+    if outputstyle not in ('fits', 'txt'):
+        raise ValueError(f'The output style must be fits or txt, not {outputstyle!r}')
     fluxunit = 'electron/s' if uncalibrated else 'W m-2 nm-1'
-    objects = dfcut.drop_duplicates(subset=idcolname)  # a source listed twice is saved once
-    release = kwargs.get('release', DEFAULT_RELEASE)
+    objects = df.drop_duplicates(subset=idcolname)
     names = object_names(objects[idcolname], objects[namecol] if namecol and namecol != idcolname else None, release)
     os.makedirs(fpath, exist_ok=True)
     for (_, row), objname in tqdm(zip(objects.iterrows(), names), total=len(objects), desc='Saving spectra to files',
@@ -833,8 +918,10 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
             t = Table(arr, names=('wave', 'flux', 'fluxerror'),
                       units=('nm', None, None) if uncalibrated else ('nm', fluxunit, fluxunit))
             t.meta['SOURCEID'] = int(row[idcolname])
-            t.meta['OBJECT'] = str(row[namecol]) if namecol and pd.notna(row[namecol]) else objname
-            t.meta['XPMODE'] = f'convert {kwargs["xp"]}' if uncalibrated else 'calibrate'
+            name = row[namecol] if namecol else None
+            t.meta['OBJECT'] = str(name).strip() if name is not None and pd.notna(name) and str(name).strip() \
+                else objname  # blank names (as fits tables store missing ones) are missing
+            t.meta['XPMODE'] = f'convert {xp}' if uncalibrated else 'calibrate'
             t.meta['RELEASE'] = f'Gaia {release.upper()}'
             t.meta['GAIAXPY'] = gaiaxpy.__version__
             hdu = fits.table_to_hdu(t)
@@ -880,11 +967,7 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     wave, _ = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs['xp'], release)
     size = output_size(int(ids.notna().sum()), DEFAULT_POINTS[release] if wave is None else len(wave),
                        kwargs.get('outputstyle', None), kwargs.get('table', None))
-    free = shutil.disk_usage(os.path.dirname(fname)).free
-    log.info(f'The outputs will take up to about {size / 1e9:.1f} GB ({free / 1e9:.0f} GB free)')
-    if size > free:
-        raise OSError(f'The outputs need about {size / 1e9:.1f} GB but only {free / 1e9:.1f} GB is free: '
-                      f'free some space, use fewer wavelengths (-s) or leave out the per-object files (-o)')
+    check_space(size, os.path.dirname(fname))
     partdir = os.path.splitext(fname)[0] + '_XP_bulk'
     if bulk:
         stackdf, wave, failed = download_bulk(ids.dropna().tolist(), partdir, **kwargs)
