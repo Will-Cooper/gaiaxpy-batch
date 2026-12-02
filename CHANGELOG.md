@@ -4,17 +4,29 @@
 For GaiaXPy 3.0.0 and Gaia DR4.
 
 ### Added
-- `-r`/`--release dr3|dr4`: the Gaia data release of the spectra (default `dr4`, so
+- `--bulk`: reads the DR4 spectra from the archive's bulk parquet files (139 567 files, 21 TB) instead of asking
+  the archive, for long lists or when the archive is overloaded. Files without any of the sources are skipped from
+  their footers, the others are streamed through memory (nothing from them is saved to disk), and the results of
+  each file are kept in `<input>_XP_bulk/` so that running the same command again resumes.
+- VOTable input (`.vot`, `.xml`) as well as csv.
+- `gaiaxpy-unpack`: turns a `--table` file into one FITS or txt file per source, the same as `-o` writes.
+- `--table parquet|fits`: the sources with spectra as one table (float32 flux and flux error array columns, the
+  wavelengths stored once) instead of the full and cut csvs; about eight times smaller.
+- Before downloading, the size of the outputs is estimated and printed, and the run stops if the disk does not
+  have room for them.
+- `-r`/`--release dr3|dr4`: the Gaia data release of the spectra (default `dr4`, which is
   **breaking**: `-r dr3` gives the DR3 spectra of earlier versions). DR4 mean spectra are downloaded
   as GaiaXPy 3 does (`MEAN_SPECTRUM_XP`), and calibrated or converted with the DR4 models.
-- The fits files have a `RELEASE` header keyword; default object names are `GaiaDR4_<id>` or `GaiaDR3_<id>`.
+- The FITS files have a `RELEASE` header keyword; default object names are `GaiaDR4_<id>` or `GaiaDR3_<id>`.
 - `examples/find_ids.adql` queries DR4 (`gaiadr4.xp_summary`).
 
 ### Changed
+- `pyarrow` is a direct dependency (it already came with GaiaXPy 3).
+- When no source has a spectrum, the error counts every source, not only those with a recorded reason.
 - Needs GaiaXPy 3 (`gaiaxpy>=3,<4`): 2.2.0 removed `gaiaxpy.core.server.data_release`, which this script imported.
   The archive server and retrieval types are now set here, not imported from GaiaXPy's internals.
-- **Breaking** for DR3 users too: uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60 pseudo-wavelength grid inside the
-  band's range (GaiaXPy 3 no longer extrapolates the dispersion relation), and a `-u` sampling outside the
+- **Breaking** for DR3 users too: uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60
+  pseudo-wavelength grid inside the band's range (GaiaXPy 3 no longer extrapolates the dispersion relation), and a `-u` sampling outside the
   dispersion relation is an error.
 - IDs named for the other release (e.g. `Gaia DR3 123` without `-r dr3`) are invalid source IDs.
 - Dropped the `pandas<4` cap (GaiaXPy 3 no longer sets the pandas option it guarded against).
@@ -45,7 +57,7 @@ For GaiaXPy 2.1.5 and the Gaia archive's October 2026 request limits. Needs Pyth
 - The failed csv lists every source without a spectrum with a reason, and can be used as the input to try again.
   Exit status 1 if some sources could not be downloaded, 2 if none could or the input is wrong.
 - Checks the input csv and options before asking for a password or downloading anything.
-- Source IDs are read exactly (a blank cell no longer corrupts 19 digit IDs), and `Gaia DR3 <id>` names work.
+- Source IDs are read exactly (a blank cell no longer corrupts 19-digit IDs), and `Gaia DR3 <id>` names work.
 - `-x` defaults to unset (RP), so giving it without `-u` can be warned about.
 - Packaged with `pyproject.toml`, with a `gaiaxpy-batch` command; `python gaiaxpy_batch.py` still works.
   `utils.py` and `TabulatedDispersionFunction.csv` are gone (GaiaXPy has the same dispersion function).
@@ -54,7 +66,7 @@ For GaiaXPy 2.1.5 and the Gaia archive's October 2026 request limits. Needs Pyth
 ### Fixed
 - The wavelength grid of saved spectra is the one GaiaXPy used (the default grid is 336 to 1020 nm,
   not the 336 to 1200 nm previously written).
-- Uncalibrated mode without `-s`, and uncalibrated BP spectra, no longer fail.
+- Uncalibrated mode without `-s`, and uncalibrated BP spectra no longer fail.
 - Saving without `-n`, with blank, shared or unsafe names, no longer fails or overwrites files.
 - Arrays of more than 1000 points are written to the csv in full.
 - Output names for paths containing `.csv`, and `.CSV` inputs.

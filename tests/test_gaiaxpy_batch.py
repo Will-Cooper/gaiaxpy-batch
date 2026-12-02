@@ -612,3 +612,168 @@ def test_console_formatter():
     assert formatter.format(record) == 'done 3'
     record.levelno, record.levelname = logging.WARNING, 'WARNING'
     assert formatter.format(record) == 'WARNING: done 3'
+
+
+class FakeBulk:
+    """Stands in for the DR4 bulk files: url -> (smallest, largest source ID); 800-899 have no XP spectrum"""
+
+    def __init__(self, files, broken=()):
+        self.files = files
+        self.broken = set(broken)  # files whose download always fails with a server error
+        self.rows = []  # files downloaded
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(gb, 'bulk_files', lambda: list(self.files))
+        monkeypatch.setattr(gb, 'bulk_range', lambda url: self.files[url])
+        monkeypatch.setattr(gb, 'bulk_rows', self.load)
+
+    def load(self, url, ids):
+        self.rows.append(url)
+        if url in self.broken:
+            raise OSError('HTTP Error 503: Service Unavailable')
+        low, high = self.files[url]
+        return pd.DataFrame({'source_id': [xid for xid in ids if low <= xid <= high and not 800 <= xid < 900]})
+
+
+def test_bulk(monkeypatch, tmp_path):
+    bulk = FakeBulk({'a': (1, 100), 'b': (101, 200), 'c': (801, 900), 'd': (901, 1000)})
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n5\nGaia DR4 150\n850\n5000\n')
+    combdf = gb.batch(str(fname), bulk=True, outputstyle='fits')
+    assert sorted(bulk.rows) == ['a', 'b', 'c']  # d has none of the sources, so is not downloaded
+    assert combdf.flux.notna().tolist() == [True, True, False, False]
+    failed = pd.read_csv(tmp_path / 'ids_XP_spectra_failed.csv')
+    assert failed.reason.tolist() == [gb.NO_XP, gb.NO_XP] and combdf.attrs['incomplete'] == 0
+    assert sorted(os.listdir(tmp_path / 'outputspectra')) == ['GaiaDR4_150.fits', 'GaiaDR4_5.fits']
+    assert not (tmp_path / 'ids_XP_bulk').exists()  # removed once everything is saved
+    with pytest.raises(ValueError, match='only available for Gaia DR4'):
+        gb.batch(str(fname), bulk=True, release='dr3')
+
+
+def test_bulk_resume(monkeypatch, tmp_path):
+    bulk = FakeBulk({'a': (1, 100), 'b': (101, 200), 'c': (201, 300)}, broken={'b'})
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n5\n150\n250\n')
+    combdf = gb.batch(str(fname), bulk=True, retries=1)
+    assert combdf.attrs['incomplete'] == 1 and combdf.flux.notna().sum() == 2
+    assert sorted(os.listdir(tmp_path / 'ids_XP_bulk')) == ['a', 'c', 'options.json', 'sampling.npy']  # not b
+    with pytest.raises(ValueError, match='other options'):
+        gb.batch(str(fname), bulk=True, sampling=np.linspace(600, 1000, 10))
+    bulk.broken.clear()
+    bulk.rows.clear()
+    combdf = gb.batch(str(fname), bulk=True)
+    assert bulk.rows == ['b'] and combdf.flux.notna().sum() == 3 and combdf.attrs['incomplete'] == 0
+    assert not (tmp_path / 'ids_XP_bulk').exists()
+
+
+def test_bulk_http(monkeypatch):
+    import io
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    buffer = io.BytesIO()  # a small parquet file of two row groups, as the bulk files are
+    pq.write_table(pa.table({'source_id': np.arange(10, 30, dtype=np.int64), 'x': np.arange(20.)}), buffer,
+                   row_group_size=10)
+    data = buffer.getvalue()
+    pages = {'': '<Key>a/1.parquet</Key><Key>a/_sizes.txt</Key><IsTruncated>true</IsTruncated>',
+             '&marker=a/1.parquet': '<Key>a/2.parquet</Key><IsTruncated>false</IsTruncated>'}
+
+    def urlopen(request):
+        if isinstance(request, str):  # the listing
+            page = pages[request.split(gb.BULK_PREFIX, 1)[1]]
+            return io.BytesIO(page.encode())
+        nbytes = int(request.headers['Range'].split('-')[1])  # bytes=-N: the last N bytes
+        return io.BytesIO(data[-nbytes:])
+
+    monkeypatch.setattr(gb, 'urlopen', urlopen)
+    assert gb.bulk_files() == [gb.BULK_CDN + 'a/1.parquet', gb.BULK_CDN + 'a/2.parquet']
+    assert gb.bulk_range('https://cdn/1.parquet') == (10, 29)  # from the footer alone
+    monkeypatch.setattr(gb, 'urlopen', lambda url: io.BytesIO(data))
+    assert gb.bulk_rows('https://cdn/1.parquet', [12, 25, 99]).source_id.tolist() == [12, 25]
+    pages.clear()
+    pages[''] = '<IsTruncated>false</IsTruncated>'
+    monkeypatch.setattr(gb, 'urlopen', lambda url: io.BytesIO(pages[''].encode()))
+    with pytest.raises(gb.ArchiveError, match='No bulk XP files'):
+        gb.bulk_files()
+
+
+@pytest.mark.parametrize('table', ['parquet', 'fits'])
+def test_table(archive, tmp_path, table):
+    import json
+    import pyarrow.parquet as pq
+    fname = tmp_path / 'ids.csv'
+    fname.write_text(f'source_id,name\n{BIG},a\n2,b\n850,c\n')
+    wave = np.linspace(650, 1000, 20)
+    combdf = gb.batch(str(fname), anonymous=True, table=table, sampling=wave)
+    assert sorted(os.listdir(tmp_path)) == ['ids.csv', f'ids_XP_spectra.{table}', 'ids_XP_spectra_failed.csv']
+    path = str(tmp_path / f'ids_XP_spectra.{table}')
+    if table == 'parquet':
+        df = pd.read_parquet(path)
+        meta = pq.read_schema(path).metadata
+        assert np.allclose(json.loads(meta[b'wavelength']), wave) and meta[b'release'] == b'Gaia DR4'
+        flux = np.vstack(df.flux.to_numpy())
+    else:
+        with fits.open(path) as hdus:
+            assert np.allclose(hdus['WAVELENGTH'].data, wave) and hdus['SPECTRA'].header['RELEASE'] == 'Gaia DR4'
+            df = Table(hdus['SPECTRA'].data)
+            flux = np.asarray(df['flux'])
+    assert list(df['source_id']) == [BIG, 2] and list(df['name']) == ['a', 'b']  # only sources with spectra
+    assert flux.dtype.kind == 'f' and flux.dtype.itemsize == 4 and flux.shape == (2, 20)  # float32
+    assert np.allclose(flux, np.vstack(combdf.flux.dropna().to_numpy()), rtol=1e-6)
+
+
+@pytest.mark.parametrize('table', ['parquet', 'fits'])
+def test_unpack(archive, tmp_path, table):
+    direct, packed = tmp_path / 'direct', tmp_path / 'packed'
+    for folder in (direct, packed):
+        folder.mkdir()
+        (folder / 'ids.csv').write_text('source_id,name\n1,a\n2,\n850,c\n')
+    gb.batch(str(direct / 'ids.csv'), anonymous=True, outputstyle='fits', namecol='name')
+    gb.batch(str(packed / 'ids.csv'), anonymous=True, table=table)
+    gb.unpack_main(['-f', str(packed / f'ids_XP_spectra.{table}'), '-n', 'name'])
+    files = sorted(os.listdir(direct / 'outputspectra'))
+    assert files == sorted(os.listdir(packed / 'outputspectra')) == ['GaiaDR4_2.fits', 'a.fits']
+    for name in files:  # the same files as gaiaxpy-batch -o fits, to float32 precision
+        a, b = (fits.getdata(str(folder / 'outputspectra' / name), 1) for folder in (direct, packed))
+        assert np.array_equal(a['wave'], b['wave']) and np.allclose(a['flux'], b['flux'], rtol=1e-6)
+        ha, hb = (fits.getheader(str(folder / 'outputspectra' / name), 1) for folder in (direct, packed))
+        assert all(ha[key] == hb[key] for key in ('SOURCEID', 'OBJECT', 'XPMODE', 'RELEASE', 'TUNIT2'))
+    gb.unpack(str(packed / f'ids_XP_spectra.{table}'), 'txt')
+    assert os.path.exists(packed / 'outputspectra' / 'GaiaDR4_1.txt')
+    with pytest.raises(SystemExit):
+        gb.unpack_main(['-f', str(packed / 'ids.csv')])  # not a table
+    with pytest.raises(SystemExit):
+        gb.unpack_main(['-f', str(packed / f'ids_XP_spectra.{table}'), '-n', 'nosuch'])
+
+
+def test_table_uncalibrated_fits(archive, tmp_path):
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n1\n')
+    gb.batch(str(fname), anonymous=True, table='fits', uncalibrated=True)
+    header = fits.getheader(str(tmp_path / 'ids_XP_spectra.fits'), 'SPECTRA')
+    assert header['XPMODE'] == 'convert RP'
+    assert [header[key] for key in header if key.startswith('TUNIT')] == ['electron/s', 'electron/s']
+    with pytest.raises(ValueError, match='parquet or fits'):
+        gb.save_table(pd.DataFrame({'flux': [], 'flux_error': []}), 'x', np.ones(2), 'hdf5')
+
+
+def test_output_size_guard(archive, monkeypatch, tmp_path):
+    assert gb.output_size(1_700_000, 120, table='parquet') < 2e9  # float32 flux and error, no csvs
+    assert 30e9 < gb.output_size(1_700_000, 120, 'fits') < 40e9  # as measured: ~6.4 GB per csv, ~11 kB per fits
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n1\n2\n')
+    monkeypatch.setattr(gb.shutil, 'disk_usage', lambda path: SimpleNamespace(free=1000))
+    with pytest.raises(OSError, match='only 0.0 GB is free'):
+        gb.batch(str(fname), anonymous=True, outputstyle='fits')
+    assert archive.calls == []  # stopped before downloading
+
+
+def test_votable_input(archive, tmp_path):
+    fname = str(tmp_path / 'ids.vot')
+    Table({'source_id': np.array([BIG, 2], dtype=np.int64), 'teff': [2900., 3000.]}).write(fname, format='votable')
+    combdf = gb.batch(fname, anonymous=True)
+    assert combdf.source_id.tolist() == [BIG, 2] and combdf.flux.notna().all() and 'teff' in combdf
+    assert os.path.exists(tmp_path / 'ids_XP_spectra.csv')
