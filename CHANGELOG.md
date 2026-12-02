@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+For GaiaXPy 3.0.0 and Gaia DR4.
+
+### Added
+- `-r`/`--release dr3|dr4`: the Gaia data release of the spectra (default `dr3`). DR4 mean spectra are downloaded
+  as GaiaXPy 3 does (`MEAN_SPECTRUM_XP`), and calibrated or converted with the DR4 models.
+- The fits files have a `RELEASE` header keyword; default object names are `GaiaDR3_<id>` or `GaiaDR4_<id>`.
+
+### Changed
+- Needs GaiaXPy 3 (`gaiaxpy>=3,<4`): 2.2.0 removed `gaiaxpy.core.server.data_release`, which this script imported.
+  The archive server and retrieval types are now set here, not imported from GaiaXPy's internals.
+- Uncalibrated (`-u`) spectra by default keep only the points of GaiaXPy's 0-60 pseudo-wavelength grid inside the
+  band's range (GaiaXPy 3 no longer extrapolates the dispersion relation), and a `-u` sampling outside the
+  dispersion relation is an error.
+- IDs named for the other release (e.g. `Gaia DR3 123` with `-r dr4`) are invalid source IDs.
+- Dropped the `pandas<4` cap (GaiaXPy 3 no longer sets the pandas option it guarded against).
+- Pins refreshed in a fresh Python 3.12 environment (astropy 8.0.3, astroquery 0.4.12, charset-normalizer 3.5.3,
+  PyYAML 6.0.4, soupsieve 4.1.4, ...), and `actions/checkout` v7 in every workflow.
+
 ## 2.0.2 (2026-11-13)
 ### Fixed
 - `--version` reported 2.0.0 on the 2.0.1 release: the version now has one source, `gaiaxpy_batch.__version__`.

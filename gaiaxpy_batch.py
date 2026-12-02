@@ -1,10 +1,10 @@
 # coding: utf-8
 """
-Batch downloading of Gaia DR3 XP spectra, calibrated (or converted) with GaiaXPy.
+Batch downloading of Gaia DR3 or DR4 XP spectra, calibrated (or converted) with GaiaXPy.
 
 GaiaXPy sends every source ID it is given to the Gaia archive in a single DataLink request, logging in each time,
 and the archive limits each request to 50 (anonymous) or 5000 (logged in) source IDs.
-This script downloads the XP continuous spectra with astroquery in chunks, in parallel threads that each log in once,
+This script downloads the mean XP spectra with astroquery in chunks, in parallel threads that each log in once,
 retries server-side failures with increasing waits, and passes the downloaded coefficients to GaiaXPy.
 The spectra are saved to csv and (optionally) per-object fits/txt files.
 """
@@ -29,8 +29,7 @@ from astropy.table import Table
 from astroquery import log as astroquery_log
 from astroquery.gaia import GaiaClass
 import gaiaxpy
-from gaiaxpy import calibrate, convert, pwl_to_wl, wl_to_pwl
-from gaiaxpy.core.server import data_release, gaia_server
+from gaiaxpy import calibrate, convert, pwl_range, pwl_to_wl, wl_to_pwl
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
@@ -42,7 +41,6 @@ log = logging.getLogger('gaiaxpy_batch')
 SAMPLING_FUNCTIONS = ('linspace', 'arange', 'geomspace')
 DEFAULT_PWL = np.linspace(0, 60, 600)  # default pseudo-wavelength sampling of gaiaxpy.convert
 WL_LIMITS = (330., 1050.)  # absolute wavelength [nm] limits accepted by gaiaxpy.calibrate
-PWL_LIMITS = (-10., 70.)  # pseudo-wavelength limits accepted by gaiaxpy.convert
 
 # Gaia archive user quotas: https://www.cosmos.esa.int/web/gaia-users/archive/collaborate#GaiaArchiveUserQuotas
 ANONYMOUS_CHUNKSIZE = 50  # DataLink sources per request, anonymous
@@ -53,7 +51,12 @@ RETRY_DELAY = 30.  # seconds to wait before the first retry, doubled for each on
 TIMEOUT = 900.  # seconds without a response before a connection is given up
 ABORT_AFTER = 3  # chunks in a row failing every retry before the archive is taken to be unavailable
 
-ID_PATTERN = re.compile(r'^\s*(?:Gaia\s*)?(?:DR3\s*)?(\d{1,19})\s*$', re.IGNORECASE)  # 123 or Gaia DR3 123
+# DataLink retrieval types of the mean XP spectra, as in GaiaXPy 3's gaiaxpy.core.server (not imported: internal)
+RETRIEVAL_TYPES = {'dr3': 'XP_CONTINUOUS', 'dr4': 'MEAN_SPECTRUM_XP'}
+DEFAULT_RELEASE = 'dr3'
+GAIA_SERVER = 'https://gea.esac.esa.int/'
+
+ID_PATTERN = re.compile(r'^\s*(?:Gaia\s*)?(?:(DR\d)\s*)?(\d{1,19})\s*$', re.IGNORECASE)  # 123 or Gaia DR4 123
 UNSAFE_PATTERN = re.compile(r'[^\w.+-]+')  # characters replaced by _ in file names
 LIMIT_PATTERN = re.compile(r'Maximum number of Source Ids reached \(max: (\d+)')  # archive's request size error
 STATUS_PATTERN = re.compile(r'\b(?:HTTP Error|Error|status code)\s*:?\s*(\d{3})\b', re.IGNORECASE)
@@ -82,7 +85,9 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
     """Command line arguments, named as the keywords of batch"""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('-f', '--filename', required=True, metavar='Filename',
-                        help='Input CSV file containing the Gaia DR3 Source IDs')
+                        help='Input CSV file containing the Gaia Source IDs')
+    parser.add_argument('-r', '--release', type=str.lower, choices=tuple(RETRIEVAL_TYPES), default=DEFAULT_RELEASE,
+                        help=f'Gaia data release to download the spectra from (default: {DEFAULT_RELEASE})')
     parser.add_argument('-s', '--sampling', nargs=4, metavar=('numpy function', 'start', 'end', 'step'),
                         help='Wavelength [absolute nm] sampling to be retrieved, e.g. "linspace 600 1050 120" '
                              f'(functions: {", ".join(SAMPLING_FUNCTIONS)})')
@@ -92,10 +97,10 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument('-o', '--outputstyle', choices=('fits', 'txt'),
                         help='Output of produced spectra (default: None)')
     parser.add_argument('-i', '--idcolname', default='source_id', metavar='Source ID column name',
-                        help='Name of the column relating to DR3 Source ID')
+                        help='Name of the column relating to the Gaia Source ID')
     parser.add_argument('-n', '--namecol', metavar='Object name column name',
                         help='Name of the column relating to the object name (for saving spectra, '
-                             'default: GaiaDR3_<source_id>)')
+                             'default: Gaia<release>_<source_id>, e.g. GaiaDR4_<source_id>)')
     parser.add_argument('-u', '--uncalibrated', action='store_true',
                         help='Get the internally calibrated BP or RP spectrum (gaiaxpy.convert, electron/s) '
                              'instead of the calibrated one (gaiaxpy.calibrate, W m-2 nm-1)')
@@ -149,8 +154,8 @@ def get_credentials(username: Optional[str] = None, password: Optional[str] = No
     return username, password
 
 
-def get_sampling(sampling: Optional[np.ndarray] = None, uncalibrated: bool = False,
-                 xp: Optional[str] = 'RP') -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+def get_sampling(sampling: Optional[np.ndarray] = None, uncalibrated: bool = False, xp: Optional[str] = 'RP',
+                 release: str = DEFAULT_RELEASE) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """
     Validates the wavelength sampling [nm] and returns (wavelengths in GaiaXPy's output order, sampling for GaiaXPy):
     nm for calibrate (both None for GaiaXPy's default), ascending pseudo-wavelength for convert
@@ -167,28 +172,29 @@ def get_sampling(sampling: Optional[np.ndarray] = None, uncalibrated: bool = Fal
     xp = (xp or 'RP').upper()
     if xp not in ('BP', 'RP'):
         raise ValueError(f'The spectrum must be BP or RP, not {xp!r}')
-    if sampling is None:
-        pwl = DEFAULT_PWL.copy()
-        wave = pwl_to_wl(xp, pwl)
-    else:
-        wave = np.asarray(sampling, dtype=float)
-        pwl = wl_to_pwl(xp, wave)
-        order = np.argsort(pwl)  # BP pseudo-wavelength decreases with wavelength, GaiaXPy needs it ascending
-        pwl, wave = pwl[order], wave[order]
-    if pwl[0] < PWL_LIMITS[0] or pwl[-1] > PWL_LIMITS[1]:
-        raise ValueError(f'Sampling {wave.min():.0f}-{wave.max():.0f} nm is outside the {xp} pseudo-wavelength '
-                         f'range {PWL_LIMITS}')
-    return wave, pwl
+    if sampling is None:  # GaiaXPy's default grid, cut to the band's range (GaiaXPy 3 does not extrapolate wavelengths)
+        low, high = sorted(pwl_range(xp, release))
+        pwl = DEFAULT_PWL[(DEFAULT_PWL >= low) & (DEFAULT_PWL <= high)]
+        return pwl_to_wl(xp, pwl, release), pwl
+    wave = np.asarray(sampling, dtype=float)
+    try:
+        pwl = wl_to_pwl(xp, wave, release)
+    except ValueError as e:
+        raise ValueError(f'Sampling {wave.min():.0f}-{wave.max():.0f} nm is outside the {xp} dispersion relation of '
+                         f'Gaia {release.upper()}') from e
+    order = np.argsort(pwl)  # BP pseudo-wavelength decreases with wavelength, GaiaXPy needs it ascending
+    return wave[order], pwl[order]
 
 
 def calibrate_wrap(coeffs: pd.DataFrame, **kwargs) -> Tuple[pd.DataFrame, np.ndarray]:
     """GaiaXPy calibrate (or convert, for kwargs xp) of downloaded spectra: (source_id/flux/flux_error, sampling)"""
     sampling = kwargs.get('sampling', None)
-    truncate = kwargs.get('truncate', False)
+    options = dict(truncation=kwargs.get('truncate', False), release=kwargs.get('release', DEFAULT_RELEASE),
+                   save_file=False)
     if not kwargs.get('uncalibrated', False):
-        dfout, sampling = calibrate(coeffs, sampling=sampling, truncation=truncate, save_file=False)
+        dfout, sampling = calibrate(coeffs, sampling=sampling, **options)
     else:
-        dfout, sampling = convert(coeffs, sampling=sampling, truncation=truncate, save_file=False)
+        dfout, sampling = convert(coeffs, sampling=sampling, **options)
         dfout = dfout.loc[dfout.xp == kwargs['xp']].drop(columns='xp')
     return dfout[['source_id', 'flux', 'flux_error']], sampling
 
@@ -229,14 +235,17 @@ def _short(e: Exception) -> str:
 
 class Archive:
     """
-    Downloads XP continuous spectra from the Gaia archive with astroquery, using one session per thread
+    Downloads mean XP spectra of a Gaia release from the archive with astroquery, using one session per thread
     (each logged in once; username None for anonymous), and retrying server-side failures with increasing waits
     """
 
     def __init__(self, username: Optional[str] = None, password: Optional[str] = None, retries: int = RETRIES,
-                 delay: float = RETRY_DELAY):
+                 delay: float = RETRY_DELAY, release: str = DEFAULT_RELEASE):
         if retries < 0 or delay < 0:
             raise ValueError(f'retries ({retries}) and delay ({delay}) cannot be negative')
+        if release not in RETRIEVAL_TYPES:
+            raise ValueError(f'Release must be one of {tuple(RETRIEVAL_TYPES)}, not {release!r}')
+        self.release = release
         self.username = username
         self.password = password
         self.retries = retries
@@ -248,7 +257,7 @@ class Archive:
         """The astroquery session of this thread, created (and logged in) on first use"""
         gaia = getattr(self._local, 'gaia', None)
         if gaia is None:
-            gaia = GaiaClass(gaia_tap_server=gaia_server, gaia_data_server=gaia_server, show_server_messages=False)
+            gaia = GaiaClass(gaia_tap_server=GAIA_SERVER, gaia_data_server=GAIA_SERVER, show_server_messages=False)
             if self.username:
                 try:
                     self.retry(lambda: self._login(gaia), 'Login')
@@ -288,12 +297,14 @@ class Archive:
                 self.stop.wait(wait)
 
     def load(self, idlist: List[int]) -> Optional[pd.DataFrame]:
-        """XP continuous spectra of the source IDs, downloaded as GaiaXPy does; None if none of them have any"""
+        """Mean XP spectra of the source IDs, downloaded as GaiaXPy does; None if none of them have any"""
+        retrieval_type = RETRIEVAL_TYPES[self.release]
+
         def attempt():
-            result = self.session().load_data(ids=idlist, format='csv', data_release=data_release,
-                                              data_structure='DATAMODEL_GAIA', retrieval_type='XP_CONTINUOUS',
+            result = self.session().load_data(ids=idlist, format='csv', data_release=f'Gaia {self.release.upper()}',
+                                              data_structure='DATAMODEL_GAIA', retrieval_type=retrieval_type,
                                               avoid_datatype_check=True)
-            keys = [key for key in result if 'continuous' in key.lower()]
+            keys = [key for key in result if key.startswith(retrieval_type)]
             return result[keys[0]][0].to_pandas() if keys else None
         return self.retry(attempt, f'Download of {len(idlist)} sources starting {idlist[0]}')
 
@@ -411,7 +422,7 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
                 **kwargs) -> Tuple[pd.DataFrame, np.ndarray, Dict[int, str]]:
     """
     Downloads XP spectra for a list of source IDs in chunks, in parallel threads, and calibrates them with GaiaXPy
-    (kwargs: sampling, truncate, uncalibrated, xp; retry_delay None for RETRY_DELAY).
+    (kwargs: release, sampling, truncate, uncalibrated, xp; retry_delay None for RETRY_DELAY).
     Returns (source_id/flux/flux_error, ascending wavelengths [nm], {source ID: reason} for those without a spectrum).
     While downloading, the working directory is a temporary one (astroquery writes files to it), the socket timeout
     is timeout, and stdout is hidden (GaiaXPy and astroquery print progress bars and raw error pages to it)
@@ -421,7 +432,7 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
         raise ValueError('No source IDs given')
     kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
     wave, gaiaxpy_sampling = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False),
-                                          kwargs['xp'])
+                                          kwargs['xp'], kwargs.get('release', DEFAULT_RELEASE))
     kwargs['sampling'] = gaiaxpy_sampling
     if username and workers > LOGGED_IN_MAX_WORKERS:
         log.warning(f'The Gaia archive allows {LOGGED_IN_MAX_WORKERS} active jobs per user, '
@@ -433,7 +444,8 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
     workers = min(workers, len(xchunk))
     log.info(f'{len(xpids)} sources in {len(xchunk)} chunks of up to {chunksize}, using {workers} workers, '
              f'{"logged in as " + username if username else "anonymously"}')
-    archive = Archive(username, password, retries, RETRY_DELAY if retry_delay is None else retry_delay)
+    archive = Archive(username, password, retries, RETRY_DELAY if retry_delay is None else retry_delay,
+                      kwargs.get('release', DEFAULT_RELEASE))
     state = dict(limit=None, exhausted=0, abort=None, lock=threading.Lock())
     res, samplings, failed = [], [], {}
     oldtimeout = socket.getdefaulttimeout()
@@ -510,20 +522,22 @@ def output_names(fname: str) -> Tuple[str, str, str]:
     return stem + '.csv', stem + '_cut.csv', stem + '_failed.csv'
 
 
-def read_ids(values: pd.Series) -> pd.Series:
+def read_ids(values: pd.Series, release: str = DEFAULT_RELEASE) -> pd.Series:
     """
-    Gaia DR3 source IDs (Int64, missing where invalid) from a column read as strings (floats lose the last digits
-    of 19 digit IDs), as plain integers or names such as 'Gaia DR3 123'
+    Gaia source IDs (Int64, missing where invalid) from a column read as strings (floats lose the last digits
+    of 19 digit IDs), as plain integers or names such as 'Gaia DR4 123' (invalid if naming another release)
     """
     def parse(value):
         match = None if pd.isna(value) else ID_PATTERN.match(str(value))
-        return int(match.group(1)) if match and int(match.group(1)) < 2 ** 63 else pd.NA
+        if not match or (match.group(1) and match.group(1).lower() != release):
+            return pd.NA
+        return int(match.group(2)) if int(match.group(2)) < 2 ** 63 else pd.NA
     return pd.Series([parse(value) for value in values], index=values.index, dtype='Int64')
 
 
 def validate_inputs(fname: str, idcolname: str = 'source_id', namecol: Optional[str] = None,
                     outputstyle: Optional[str] = None, sampling: Optional[np.ndarray] = None,
-                    uncalibrated: bool = False, xp: Optional[str] = None):
+                    uncalibrated: bool = False, xp: Optional[str] = None, release: str = DEFAULT_RELEASE):
     """Checks the input csv and options before anything is downloaded, raising a ValueError or OSError if wrong"""
     if not os.path.isfile(fname):
         raise FileNotFoundError(f'Input file {fname} not found')
@@ -538,22 +552,22 @@ def validate_inputs(fname: str, idcolname: str = 'source_id', namecol: Optional[
         raise ValueError(f'The output style must be fits or txt, not {outputstyle!r}')
     if xp is not None and not uncalibrated:
         log.warning(f'-x {xp} only applies to uncalibrated (-u) spectra, calibrated spectra combine BP and RP')
-    get_sampling(sampling, uncalibrated, xp)
+    get_sampling(sampling, uncalibrated, xp, release)
     outdir = os.path.dirname(os.path.abspath(fname))
     if not os.access(outdir, os.W_OK):
         raise PermissionError(f'Cannot write the outputs to {outdir}, copy the input csv somewhere writable')
 
 
-def object_names(ids: pd.Series, names: Optional[pd.Series] = None) -> List[str]:
+def object_names(ids: pd.Series, names: Optional[pd.Series] = None, release: str = DEFAULT_RELEASE) -> List[str]:
     """
     File names (without extension) for the per-object spectra: the object name made safe for a file name,
-    or GaiaDR3_<source_id> without one (or names None). Names shared by different sources get _<source_id> added
+    or Gaia<RELEASE>_<source_id> without one (or names None). Names shared by different sources get _<source_id> added
     """
     files = []
     for i, xid in enumerate(ids):
         name = None if names is None else names.iloc[i]
         name = '' if name is None or pd.isna(name) else UNSAFE_PATTERN.sub('_', str(name).strip()).strip('._')
-        files.append(name or f'GaiaDR3_{int(xid)}')
+        files.append(name or f'Gaia{release.upper()}_{int(xid)}')
     counts = Counter(files)
     duplicates = sorted(name for name, count in counts.items() if count > 1)
     if duplicates:
@@ -566,7 +580,7 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
          **kwargs):
     """
     Saves the input csv merged with the spectra (df) to the full and cut csvs, failed ({source ID: reason}) to the
-    failed csv, and with kwargs outputstyle fits or txt, one file per object (kwargs idcolname, namecol,
+    failed csv, and with kwargs outputstyle fits or txt, one file per object (kwargs idcolname, namecol, release,
     uncalibrated and xp as for batch)
     """
     outputstyle = kwargs.get('outputstyle', None)
@@ -590,7 +604,8 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
         return
     fluxunit = 'electron/s' if uncalibrated else 'W m-2 nm-1'
     objects = dfcut.drop_duplicates(subset=idcolname)  # a source listed twice is saved once
-    names = object_names(objects[idcolname], objects[namecol] if namecol and namecol != idcolname else None)
+    release = kwargs.get('release', DEFAULT_RELEASE)
+    names = object_names(objects[idcolname], objects[namecol] if namecol and namecol != idcolname else None, release)
     os.makedirs(fpath, exist_ok=True)
     for (_, row), objname in tqdm(zip(objects.iterrows(), names), total=len(objects), desc='Saving spectra to files',
                                   file=sys.stderr):
@@ -604,6 +619,7 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
             t.meta['SOURCEID'] = int(row[idcolname])
             t.meta['OBJECT'] = str(row[namecol]) if namecol and pd.notna(row[namecol]) else objname
             t.meta['XPMODE'] = f'convert {kwargs["xp"]}' if uncalibrated else 'calibrate'
+            t.meta['RELEASE'] = f'Gaia {release.upper()}'
             t.meta['GAIAXPY'] = gaiaxpy.__version__
             hdu = fits.table_to_hdu(t)
             if uncalibrated:  # electron is not a FITS standard unit, which astropy would silently drop
@@ -619,25 +635,29 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     """
     fname = os.path.abspath(fname)
     idcolname = kwargs.get('idcolname', 'source_id')
+    release = kwargs.setdefault('release', DEFAULT_RELEASE)
     validate_inputs(fname, idcolname, kwargs.get('namecol', None), kwargs.get('outputstyle', None),
-                    kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs.get('xp', None))
+                    kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs.get('xp', None),
+                    release)
     kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
     kwargs['username'], kwargs['password'] = get_credentials(kwargs.get('username', None),
                                                              kwargs.get('password', None),
                                                              kwargs.pop('anonymous', False))
     df = pd.read_csv(fname, dtype={idcolname: str})  # as strings, floats would lose digits of 19 digit IDs
-    ids = read_ids(df[idcolname])
+    ids = read_ids(df[idcolname], release)
     invalid = {'' if pd.isna(value) else str(value): INVALID_ID for value in df[idcolname][ids.isna()]}
     if invalid:
         examples = ', '.join(repr(value) for value in list(invalid)[:3])
         hint = (' (written in scientific notation, e.g. by a spreadsheet, so digits have been lost)'
-                if any('e+' in value.lower() for value in invalid) else '')
+                if any('e+' in value.lower() for value in invalid) else
+                ' (named for another release: choose the release with -r)'
+                if any((m := ID_PATTERN.match(value)) and m.group(1) for value in invalid) else '')
         nrows = int(ids.isna().sum())
-        log.warning(f'{nrows} row{"s have" if nrows > 1 else " has"} no valid Gaia DR3 source ID{hint}, '
+        log.warning(f'{nrows} row{"s have" if nrows > 1 else " has"} no valid Gaia {release.upper()} source ID{hint}, '
                     f'e.g. {examples}')
     df[idcolname] = ids
     if ids.isna().all():
-        raise ValueError(f'No valid Gaia DR3 source IDs in column {idcolname!r} of {fname}')
+        raise ValueError(f'No valid Gaia {release.upper()} source IDs in column {idcolname!r} of {fname}')
     stackdf, wave, failed = download_xp(ids.dropna().tolist(), **kwargs)
     stackdf = stackdf.astype({'source_id': 'Int64'}).rename(columns={'source_id': idcolname})
     combdf = pd.merge(df, stackdf, on=idcolname, how='left')

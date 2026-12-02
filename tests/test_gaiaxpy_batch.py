@@ -36,13 +36,15 @@ class FakeServer:
         self.litter = litter  # leave a temp_ directory in the working directory, as astroquery does when killed
         self.logins = 0
         self.calls = []
+        self.options = None  # load_data arguments of the last request
         self.successes = 0
 
     def gaiaclass(self, **kwargs):
         return FakeGaia(self)
 
-    def load(self, ids):
+    def load(self, ids, **options):
         self.calls.append(list(ids))
+        self.options = options
         if self.litter:
             os.mkdir(f'temp_{len(self.calls)}')
         if self.down_after is not None and self.successes >= self.down_after:
@@ -64,7 +66,7 @@ class FakeServer:
         if not good:
             return {}
         table = SimpleNamespace(to_pandas=lambda: pd.DataFrame({'source_id': good}))
-        return {'XP_CONTINUOUS_DATAMODEL_GAIA.csv': [table]}
+        return {f'{options["retrieval_type"]}_DATAMODEL_GAIA.csv': [table]}
 
 
 class FakeGaia:
@@ -82,7 +84,7 @@ class FakeGaia:
             self._GaiaClass__gaiadata._TapPlus__isLoggedIn = True
 
     def load_data(self, ids, **kwargs):
-        return self.server.load(ids)
+        return self.server.load(ids, **kwargs)
 
 
 class FakeGaiaXPy:
@@ -90,6 +92,7 @@ class FakeGaiaXPy:
 
     def __init__(self, error=ValueError):
         self.calls = []
+        self.options = None  # keywords of the last call
         self.error = error
 
     def _check(self, coeffs):
@@ -99,12 +102,14 @@ class FakeGaiaXPy:
         return list(coeffs.source_id)
 
     def calibrate(self, coeffs, sampling=None, **kwargs):
+        self.options = kwargs
         ids = self._check(coeffs)
         sampling = DEFAULT_WAVE if sampling is None else sampling
         return pd.DataFrame({'source_id': ids, 'flux': [sampling * xid for xid in ids],
                              'flux_error': [np.ones_like(sampling) for _ in ids]}), sampling
 
     def convert(self, coeffs, sampling=None, **kwargs):
+        self.options = kwargs
         ids = self._check(coeffs)
         rows = [{'source_id': xid, 'xp': xp,
                  'flux': None if xp == 'BP' and 700 <= xid < 710 else sampling.copy(),  # 700-709 have only RP
@@ -160,12 +165,19 @@ def test_version_single_source():
 def test_get_sampling():
     wave, pwl = gb.get_sampling(np.linspace(340, 640, 30), uncalibrated=True, xp='BP')
     assert np.all(np.diff(pwl) > 0)  # GaiaXPy needs ascending pseudo-wavelength
-    assert np.allclose(pwl, wl_to_pwl('BP', wave))
+    assert np.allclose(pwl, wl_to_pwl('BP', wave, 'dr3'))
     assert gb.get_sampling(None) == (None, None)
     with pytest.raises(ValueError):
         gb.get_sampling(np.linspace(300, 1100, 10))
     with pytest.raises(ValueError):
         gb.get_sampling(np.linspace(1000, 600, 10))
+    with pytest.raises(ValueError, match='dispersion relation of Gaia DR3'):
+        gb.get_sampling(np.linspace(200, 400, 10), uncalibrated=True, xp='RP')
+    for release in gb.RETRIEVAL_TYPES:  # default -u grid: GaiaXPy's, within each band's range
+        for xp in ('BP', 'RP'):
+            wave, pwl = gb.get_sampling(uncalibrated=True, xp=xp, release=release)
+            low, high = sorted(gb.pwl_range(xp, release))
+            assert np.isin(pwl, gb.DEFAULT_PWL).all() and low <= pwl[0] and pwl[-1] <= high and len(pwl) > 300
 
 
 def test_is_transient():
@@ -284,10 +296,10 @@ def test_interrupt_keeps_finished(monkeypatch):
     server, _ = install(monkeypatch)
     load = server.load
 
-    def slow_after_first(ids):  # otherwise one worker can finish all 20 chunks before the interrupt
+    def slow_after_first(ids, **options):  # otherwise one worker can finish all 20 chunks before the interrupt
         if server.calls:
             time.sleep(0.2)
-        return load(ids)
+        return load(ids, **options)
 
     server.load = slow_after_first
     real = gb.as_completed
@@ -337,9 +349,9 @@ def test_convert_bp_ascending(archive):
     stackdf, wave, failed = gb.download_xp([1, 2], uncalibrated=True, xp='BP', sampling=np.linspace(340, 640, 50))
     assert np.all(np.diff(wave) > 0)
     for flux in stackdf.flux:  # the fake flux is the pseudo-wavelength, so it should follow the wavelengths
-        assert np.allclose(flux, wl_to_pwl('BP', wave))
+        assert np.allclose(flux, wl_to_pwl('BP', wave, 'dr3'))
     stackdf, wave, failed = gb.download_xp([1, 2], uncalibrated=True, xp='RP')  # default sampling
-    assert len(wave) == len(gb.DEFAULT_PWL) and np.all(np.diff(wave) > 0)
+    assert np.all(np.diff(wave) > 0) and 630 < wave[0] and wave[-1] < 1025  # RP's range
 
 
 @pytest.mark.parametrize('outputstyle', ['txt', 'fits'])
@@ -409,6 +421,21 @@ def test_read_ids():
     ids = gb.read_ids(values)
     assert ids.iloc[0] == BIG and ids.iloc[2] == 138877256416618112 and ids.iloc[3] == 5 and ids.iloc[6] == 42
     assert ids[[1, 4, 5, 7]].isna().all()
+    dr4 = gb.read_ids(pd.Series(['Gaia DR4 7', 'Gaia DR3 8', '9']), 'dr4')
+    assert dr4.iloc[0] == 7 and pd.isna(dr4.iloc[1]) and dr4.iloc[2] == 9
+
+
+@pytest.mark.parametrize('release, retrieval_type', [('dr3', 'XP_CONTINUOUS'), ('dr4', 'MEAN_SPECTRUM_XP')])
+def test_release(monkeypatch, tmp_path, release, retrieval_type):
+    server, gaiaxpy = install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n1\n')
+    gb.main(['-a', '-f', str(fname), '-o', 'fits', '-r', release.upper()])
+    assert server.options['retrieval_type'] == retrieval_type
+    assert server.options['data_release'] == f'Gaia {release.upper()}'
+    assert gaiaxpy.options['release'] == release
+    header = fits.getheader(str(tmp_path / 'outputspectra' / f'Gaia{release.upper()}_1.fits'), 1)
+    assert header['RELEASE'] == f'Gaia {release.upper()}'
 
 
 def test_batch_blank_and_prefixed_ids(archive, tmp_path):

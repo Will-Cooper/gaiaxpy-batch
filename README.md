@@ -1,7 +1,7 @@
 # GaiaXPy - Batch
-Download the Gaia DR3 BP/RP ("XP") spectra of a list of sources, however long, and save them as
+Download the Gaia DR3 or DR4 BP/RP ("XP") spectra of a list of sources, however long, and save them as
 csv tables and, if you like, one fits or txt file per object.
-You give it a csv file of Gaia DR3 source IDs; it fetches the spectra from the
+You give it a csv file of Gaia source IDs; it fetches the spectra from the
 [Gaia archive](https://gea.esac.esa.int/archive/) and turns them into flux against wavelength with
 [GaiaXPy](https://github.com/gaia-dpci/GaiaXPy), the official Gaia tool for XP spectra.
 
@@ -49,7 +49,7 @@ Type the commands into a terminal (on Windows, the "Miniforge Prompt" installed 
    ```bash
    gaiaxpy-batch --version
    ```
-   which prints the versions, e.g. `gaiaxpy-batch 2.0.2 (GaiaXPy 2.1.5)`.
+   which prints the versions, e.g. `gaiaxpy-batch 2.0.2 (GaiaXPy 3.0.0)`.
 6. **Run the example**, five sources (one of which has no XP spectrum), without logging in:
    ```bash
    gaiaxpy-batch -a -f examples/example_ids.csv -n name -o fits
@@ -75,7 +75,7 @@ python -m pip install --no-deps .
 ```
 
 ## Your list of sources
-The input is a csv (comma separated values) file with a column of Gaia DR3 source IDs, called `source_id`
+The input is a csv (comma separated values) file with a column of Gaia source IDs, called `source_id`
 (or any name, given with `-i`), and any other columns you like, which are kept in the outputs:
 ```csv
 source_id,shortname
@@ -83,21 +83,24 @@ source_id,shortname
 142522579844473600,bob
 Gaia DR3 208760841091097472,charles
 ```
-* The IDs can be plain numbers or `Gaia DR3 <number>`, as SIMBAD and VizieR write them.
+* Spectra come from Gaia DR3 by default; `-r dr4` gives the Gaia DR4 ones.
+* The IDs can be plain numbers or `Gaia DR3 <number>` (`Gaia DR4 <number>` with `-r dr4`), as SIMBAD and VizieR
+  write them. An ID named for the other release counts as invalid, as a source's ID can change between releases.
 * Rows without a valid source ID are listed in the failed csv (see [What you get](#what-you-get)).
   If the IDs look like `1.38877E+17`, a spreadsheet has rounded them: they have lost digits and cannot be used.
   Make the column "text" in the spreadsheet, or keep the file as a csv.
-* A column of names (`-n shortname`) names the per-object files; otherwise they are `GaiaDR3_<source_id>`.
+* A column of names (`-n shortname`) names the per-object files; otherwise they are `GaiaDR3_<source_id>` (or `GaiaDR4_...`).
 
 Where to get source IDs:
 * **The Gaia archive**: [gea.esac.esa.int/archive](https://gea.esac.esa.int/archive/), "Search", "Advanced (ADQL)".
   [`examples/find_ids.adql`](examples/find_ids.adql) is an example query (the 2237 sources within 20 pc with XP spectra);
   download the result as csv.
 * **SIMBAD**: the "Gaia DR3 ..." identifier of each object.
-* **Cross-matches** of your own catalogue with `gaiadr3.gaia_source`.
+* **Cross-matches** of your own catalogue with `gaiadr3.gaia_source` (or `gaiadr4.gaia_source`).
 
-Only about 220 million sources (mostly brighter than G = 17.65 mag) have XP spectra:
-those with `has_xp_continuous = 'True'` in `gaiadr3.gaia_source`, or in `gaiadr3.xp_summary`.
+In DR3, only about 220 million sources (mostly brighter than G = 17.65 mag) have XP spectra:
+those with `has_xp_continuous = 'True'` in `gaiadr3.gaia_source`, or in `gaiadr3.xp_summary`
+(`gaiadr4.xp_summary` for DR4).
 The others are listed as `no XP spectrum`, so checking first saves time on long lists.
 
 ## Logging in
@@ -162,8 +165,9 @@ For an input `mysourceids.csv`, next to it:
 | `mysourceids_XP_spectra_failed.csv` | the sources without spectra, and why (only if there are any) |
 | `outputspectra/<name>.fits` or `.txt` | with `-o`: wavelength, flux and flux error, one file per object |
 
-* **Wavelengths** are in nm. By default, calibrated spectra are sampled from 336 to 1020 nm in 2 nm steps
-  (GaiaXPy's default), and uncalibrated ones at pseudo-wavelengths 0 to 60 (converted to nm).
+* **Wavelengths** are in nm. By default, calibrated spectra are sampled from 336 to 1020 nm in 2 nm (DR3) or
+  1 nm (DR4) steps (GaiaXPy's default), and uncalibrated ones at GaiaXPy's pseudo-wavelengths 0 to 60, kept within
+  the band's range (about 330-643 nm for BP and 635-1020 nm for RP) and converted to nm.
 * **Fluxes** are in W m<sup>-2</sup> nm<sup>-1</sup> (calibrated) or electron s<sup>-1</sup> (uncalibrated, `-u`).
   `electron/s` is not a standard FITS unit, so astropy warns when reading it.
 * **Partial spectra:** a calibrated spectrum is NaN (not a number) where a band is missing, e.g. below about 640 nm
@@ -208,8 +212,9 @@ gaiaxpy-batch -f FILE [options]
 | Option | What it does |
 |---|---|
 | `-f FILE`, `--filename` | the input csv (the only one you must give) |
+| `-r dr3` or `-r dr4`, `--release` | the Gaia data release of the spectra (default `dr3`) |
 | `-i NAME`, `--idcolname` | the column with the source IDs (default `source_id`) |
-| `-n NAME`, `--namecol` | the column with names for the per-object files (default `GaiaDR3_<source_id>`) |
+| `-n NAME`, `--namecol` | the column with names for the per-object files (default `GaiaDR3_<source_id>` or `GaiaDR4_<source_id>`) |
 | `-o fits` or `-o txt`, `--outputstyle` | also write one file per object, in `outputspectra/` |
 | `-s FUNCTION START END STEP`, `--sampling` | the wavelength grid in nm: `linspace 600 1050 120` (120 points), `arange 400 1000 2` (every 2 nm) or `geomspace ...`; 330 to 1050 nm |
 | `-t`, `--truncate` | use only the basis functions GaiaXPy recommends: smoother, less noisy spectra |
@@ -267,8 +272,8 @@ More about the GaiaXPy functions used:
 [calibrate tutorial](https://gaia-dpci.github.io/GaiaXPy-website/tutorials/Calibrator%20tutorial.html),
 [convert tutorial](https://gaia-dpci.github.io/GaiaXPy-website/tutorials/Converter%20tutorial.html).
 
-**Gaia DR4** (due 2 December 2026): GaiaXPy 2.1.5 only retrieves Gaia DR3 spectra;
-this script will be updated once GaiaXPy supports DR4.
+**Gaia DR4**: GaiaXPy 3 retrieves and calibrates the DR4 mean XP spectra as well (`-r dr4`).
+The DR4 epoch spectra are not supported.
 
 ## For developers
 * `requirements.txt` has the exact versions tested (`requirements-dev.txt` adds the test tools), and
@@ -289,7 +294,7 @@ this script will be updated once GaiaXPy supports DR4.
 
 ## Citing
 Please cite GaiaXPy following the instructions on its
-[documentation page](https://gaiaxpy.readthedocs.io/en/latest/cite.html); this version was tested with GaiaXPy 2.1.5.
+[documentation page](https://gaiaxpy.readthedocs.io/en/latest/cite.html); this version was tested with GaiaXPy 3.0.0.
 
 If you use the software from this repository, please cite the latest version through this Zenodo badge:
 [![DOI](https://zenodo.org/badge/501233453.svg)](https://zenodo.org/badge/latestdoi/501233453)
