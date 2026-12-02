@@ -9,6 +9,8 @@ For GaiaXPy 3.0.0 and Gaia DR4.
   their footers, the others are streamed through memory (nothing from them is saved to disk), and the results of
   each file are kept in `<input>_XP_bulk/` so that running the same command again resumes.
 - VOTable input (`.vot`, `.xml`) as well as csv.
+- `--table parquet|fits`: the sources with spectra as one table (float32 flux and flux error array columns, the
+  wavelengths stored once) instead of the full and cut csvs; about eight times smaller.
 - Before downloading, the size of the outputs is estimated and printed, and the run stops if the disk does not
   have room for them.
 - `-r`/`--release dr3|dr4`: the Gaia data release of the spectra (default `dr4`, so

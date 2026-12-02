@@ -34,6 +34,7 @@ import gaiaxpy
 from gaiaxpy import calibrate, convert, pwl_range, pwl_to_wl, wl_to_pwl
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
@@ -109,6 +110,9 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
                              'spectra)')
     parser.add_argument('-o', '--outputstyle', choices=('fits', 'txt'),
                         help='Output of produced spectra (default: None)')
+    parser.add_argument('--table', choices=('parquet', 'fits'),
+                        help='Save the spectra as one parquet or fits table (float32, one row per source) instead '
+                             'of the full and cut csvs: much smaller and quicker to read for long lists')
     parser.add_argument('-i', '--idcolname', default='source_id', metavar='Source ID column name',
                         help='Name of the column relating to the Gaia Source ID')
     parser.add_argument('-n', '--namecol', metavar='Object name column name',
@@ -682,9 +686,9 @@ def read_ids(values: pd.Series, release: str = DEFAULT_RELEASE) -> pd.Series:
     return pd.Series([parse(value) for value in values], index=values.index, dtype='Int64')
 
 
-def output_size(nsources: int, npoints: int, outputstyle: Optional[str] = None) -> int:
-    """Rough size [bytes] of the outputs: the full and cut csvs, and the per-object files"""
-    size = nsources * npoints * 2 * 2 * CSV_BYTES
+def output_size(nsources: int, npoints: int, outputstyle: Optional[str] = None, table: Optional[str] = None) -> int:
+    """Rough size [bytes] of the outputs: the full and cut csvs (or the table), and the per-object files"""
+    size = nsources * npoints * 2 * (4 if table else 2 * CSV_BYTES)  # float32 flux and error, or text twice
     if outputstyle:
         size += nsources * (npoints * FILE_BYTES[outputstyle] + FILE_OVERHEAD)
     return size
@@ -742,12 +746,53 @@ def object_names(ids: pd.Series, names: Optional[pd.Series] = None, release: str
     return [f'{name}_{int(xid)}' if counts[name] > 1 else name for name, xid in zip(files, ids)]
 
 
+def save_table(df: pd.DataFrame, fname: str, wave: np.ndarray, fmt: str, release: str = DEFAULT_RELEASE,
+               uncalibrated: bool = False, xp: str = 'RP'):
+    """
+    Saves the sources with spectra (df: the input columns, flux and flux_error) as one parquet or fits table:
+    flux and flux_error as float32 array columns (about 7 significant digits, far below the spectra's own
+    uncertainties), the wavelengths [nm] once (parquet metadata 'wavelength', or the fits WAVELENGTH extension)
+    """
+    if fmt not in ('parquet', 'fits'):
+        raise ValueError(f'The table format must be parquet or fits, not {fmt!r}')
+    columns = df.drop(columns=['flux', 'flux_error'])
+    flux, error = (np.vstack(df[col].to_numpy()).astype(np.float32) for col in ('flux', 'flux_error'))
+    unit = 'electron/s' if uncalibrated else 'W m-2 nm-1'
+    meta = {'release': f'Gaia {release.upper()}', 'gaiaxpy': gaiaxpy.__version__, 'flux_unit': unit,
+            'xpmode': f'convert {xp}' if uncalibrated else 'calibrate'}
+    if fmt == 'parquet':
+        table = pa.Table.from_pandas(columns, preserve_index=False)
+        for name, values in (('flux', flux), ('flux_error', error)):
+            table = table.append_column(name, pa.FixedSizeListArray.from_arrays(values.ravel(), values.shape[1]))
+        table = table.replace_schema_metadata({**(table.schema.metadata or {}),
+                                               b'wavelength': json.dumps(wave.tolist()).encode(),
+                                               **{key.encode(): value.encode() for key, value in meta.items()}})
+        pq.write_table(table, fname, compression='zstd')
+        return
+    t = Table.from_pandas(columns)
+    t['flux'], t['flux_error'] = flux, error
+    if not uncalibrated:  # electron is not a FITS standard unit, so it goes in the header below instead
+        t['flux'].unit = t['flux_error'].unit = unit
+    spectra = fits.table_to_hdu(t)
+    spectra.name = 'SPECTRA'
+    for key, value in meta.items():
+        spectra.header[key[:8].upper()] = value
+    if uncalibrated:
+        for i, col in enumerate(spectra.columns, 1):
+            if col.name in ('flux', 'flux_error'):
+                spectra.header[f'TUNIT{i}'] = unit
+    wavelength = fits.ImageHDU(np.asarray(wave, dtype=float), name='WAVELENGTH')
+    wavelength.header['BUNIT'] = 'nm'
+    fits.HDUList([fits.PrimaryHDU(), spectra, wavelength]).writeto(fname, overwrite=True)
+
+
 def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[Union[int, str], str]] = None,
          **kwargs):
     """
-    Saves the input csv merged with the spectra (df) to the full and cut csvs, failed ({source ID: reason}) to the
-    failed csv, and with kwargs outputstyle fits or txt, one file per object (kwargs idcolname, namecol, release,
-    uncalibrated and xp as for batch)
+    Saves the input csv merged with the spectra (df) to the full and cut csvs (or with kwargs table, the sources
+    with spectra to one parquet or fits table), failed ({source ID: reason}) to the failed csv, and with kwargs
+    outputstyle fits or txt, one file per object (kwargs idcolname, namecol, release, uncalibrated and xp as for
+    batch)
     """
     outputstyle = kwargs.get('outputstyle', None)
     idcolname = kwargs.get('idcolname', 'source_id')
@@ -757,9 +802,14 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
     fpath = os.path.join(os.path.dirname(os.path.abspath(fname)), 'outputspectra')
 
     dfcut = df.dropna(subset=['flux', ])
-    with np.printoptions(threshold=sys.maxsize, linewidth=sys.maxsize):  # full arrays, not numpy's summary
-        df.to_csv(fnameout, index=False)
-        dfcut.to_csv(fnamecut, index=False)
+    table = kwargs.get('table', None)
+    if table:
+        save_table(dfcut, os.path.splitext(fnameout)[0] + '.' + table, wave, table,
+                   kwargs.get('release', DEFAULT_RELEASE), uncalibrated, kwargs.get('xp', 'RP'))
+    else:
+        with np.printoptions(threshold=sys.maxsize, linewidth=sys.maxsize):  # full arrays, not numpy's summary
+            df.to_csv(fnameout, index=False)
+            dfcut.to_csv(fnamecut, index=False)
     if failed:
         pd.DataFrame({'source_id': list(failed.keys()), 'reason': list(failed.values())}).to_csv(fnamefail,
                                                                                                index=False)
@@ -829,7 +879,7 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
         raise ValueError(f'No valid Gaia {release.upper()} source IDs in column {idcolname!r} of {fname}')
     wave, _ = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs['xp'], release)
     size = output_size(int(ids.notna().sum()), DEFAULT_POINTS[release] if wave is None else len(wave),
-                       kwargs.get('outputstyle', None))
+                       kwargs.get('outputstyle', None), kwargs.get('table', None))
     free = shutil.disk_usage(os.path.dirname(fname)).free
     log.info(f'The outputs will take up to about {size / 1e9:.1f} GB ({free / 1e9:.0f} GB free)')
     if size > free:

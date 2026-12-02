@@ -202,7 +202,7 @@ For an input `mysourceids.csv` (or `.vot`), next to it:
 * **Disk space.** Before downloading, the script prints how much space the outputs will take, and stops if there is
   not enough. As a guide, per source: about 3.8 kB in each csv at 120 wavelengths (`-s linspace 600 1050 120`)
   or 22 kB at the default 685, plus about 11 kB (120) or 25 kB (685) per fits file. For 1.7 million sources at
-  120 wavelengths that is about 13 GB of csvs and 19 GB of fits files.
+  120 wavelengths that is about 13 GB of csvs and 19 GB of fits files, or about 1.6 GB with `--table`.
 
 * **Wavelengths** are in nm. By default, calibrated spectra are sampled from 336 to 1020 nm in 2 nm (DR3) or
   1 nm (DR4) steps (GaiaXPy's default), and uncalibrated ones at GaiaXPy's pseudo-wavelengths 0 to 60, kept within
@@ -250,6 +250,34 @@ A failure never loses more than it has to:
   its sources listed as `download failed`. With `--bulk`, the same applies to a whole bulk file: running the same
   command again tries it again.
 
+### One table of all the spectra (`--table`)
+For long lists, `--table parquet` or `--table fits` saves the sources with spectra as one table,
+`mysourceids_XP_spectra.parquet` or `.fits`, **instead of** the full and cut csvs (the failed csv is still written):
+one row per source, with your columns and `flux` and `flux_error` as array columns, and the wavelengths stored once.
+* It is about eight times smaller than the two csvs: for 1.7 million sources at 120 wavelengths, about 1.6 GB
+  instead of 13 GB, and it loads in seconds.
+* `flux` and `flux_error` are float32, which keeps about 7 significant digits: far finer than the spectra's own
+  uncertainties (about 1 per cent), so nothing is lost. (float16 cannot hold fluxes as small as 10<sup>-17</sup>.)
+  Source IDs stay 64 bit integers, as they have up to 19 digits.
+* The fits table is a single `SPECTRA` extension (not one extension per object, which would be far slower), with
+  the wavelengths in a `WAVELENGTH` extension; the parquet table keeps the wavelengths in its metadata.
+  Both also record the release, the GaiaXPy version and the flux unit. TOPCAT opens both.
+
+```python
+import json
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+df = pd.read_parquet('mysourceids_XP_spectra.parquet')
+wave = np.array(json.loads(pq.read_schema('mysourceids_XP_spectra.parquet').metadata[b'wavelength']))
+flux = np.vstack(df.flux.to_numpy())  # one row per source
+
+from astropy.io import fits
+with fits.open('mysourceids_XP_spectra.fits') as hdus:
+    wave = hdus['WAVELENGTH'].data
+    spectra = hdus['SPECTRA'].data  # spectra['source_id'], spectra['flux'][i], ...
+```
+
 Loading a fits spectrum in Python:
 ```python
 from astropy.table import Table
@@ -268,6 +296,7 @@ gaiaxpy-batch -f FILE [options]
 | `-i NAME`, `--idcolname` | the column with the source IDs (default `source_id`) |
 | `-n NAME`, `--namecol` | the column with names for the per-object files (default `GaiaDR4_<source_id>` or `GaiaDR3_<source_id>`) |
 | `-o fits` or `-o txt`, `--outputstyle` | also write one file per object, in `outputspectra/` |
+| `--table parquet` or `--table fits` | write the spectra as one table instead of the full and cut csvs (see [One table](#one-table-of-all-the-spectra---table)) |
 | `-s FUNCTION START END STEP`, `--sampling` | the wavelength grid in nm: `linspace 600 1050 120` (120 points), `arange 400 1000 2` (every 2 nm) or `geomspace ...`; 330 to 1050 nm |
 | `-t`, `--truncate` | use only the basis functions GaiaXPy recommends: smoother, less noisy spectra |
 | `-u`, `--uncalibrated` | the uncalibrated BP or RP spectrum (`gaiaxpy.convert`) instead of the calibrated one (`gaiaxpy.calibrate`) |

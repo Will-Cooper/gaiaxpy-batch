@@ -700,7 +700,44 @@ def test_bulk_http(monkeypatch):
         gb.bulk_files()
 
 
+@pytest.mark.parametrize('table', ['parquet', 'fits'])
+def test_table(archive, tmp_path, table):
+    import json
+    import pyarrow.parquet as pq
+    fname = tmp_path / 'ids.csv'
+    fname.write_text(f'source_id,name\n{BIG},a\n2,b\n850,c\n')
+    wave = np.linspace(650, 1000, 20)
+    combdf = gb.batch(str(fname), anonymous=True, table=table, sampling=wave)
+    assert sorted(os.listdir(tmp_path)) == ['ids.csv', f'ids_XP_spectra.{table}', 'ids_XP_spectra_failed.csv']
+    path = str(tmp_path / f'ids_XP_spectra.{table}')
+    if table == 'parquet':
+        df = pd.read_parquet(path)
+        meta = pq.read_schema(path).metadata
+        assert np.allclose(json.loads(meta[b'wavelength']), wave) and meta[b'release'] == b'Gaia DR4'
+        flux = np.vstack(df.flux.to_numpy())
+    else:
+        with fits.open(path) as hdus:
+            assert np.allclose(hdus['WAVELENGTH'].data, wave) and hdus['SPECTRA'].header['RELEASE'] == 'Gaia DR4'
+            df = Table(hdus['SPECTRA'].data)
+            flux = np.asarray(df['flux'])
+    assert list(df['source_id']) == [BIG, 2] and list(df['name']) == ['a', 'b']  # only sources with spectra
+    assert flux.dtype.kind == 'f' and flux.dtype.itemsize == 4 and flux.shape == (2, 20)  # float32
+    assert np.allclose(flux, np.vstack(combdf.flux.dropna().to_numpy()), rtol=1e-6)
+
+
+def test_table_uncalibrated_fits(archive, tmp_path):
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n1\n')
+    gb.batch(str(fname), anonymous=True, table='fits', uncalibrated=True)
+    header = fits.getheader(str(tmp_path / 'ids_XP_spectra.fits'), 'SPECTRA')
+    assert header['XPMODE'] == 'convert RP'
+    assert [header[key] for key in header if key.startswith('TUNIT')] == ['electron/s', 'electron/s']
+    with pytest.raises(ValueError, match='parquet or fits'):
+        gb.save_table(pd.DataFrame({'flux': [], 'flux_error': []}), 'x', np.ones(2), 'hdf5')
+
+
 def test_output_size_guard(archive, monkeypatch, tmp_path):
+    assert gb.output_size(1_700_000, 120, table='parquet') < 2e9  # float32 flux and error, no csvs
     assert 30e9 < gb.output_size(1_700_000, 120, 'fits') < 40e9  # as measured: ~6.4 GB per csv, ~11 kB per fits
     fname = tmp_path / 'ids.csv'
     fname.write_text('source_id\n1\n2\n')
