@@ -165,13 +165,13 @@ def test_version_single_source():
 def test_get_sampling():
     wave, pwl = gb.get_sampling(np.linspace(340, 640, 30), uncalibrated=True, xp='BP')
     assert np.all(np.diff(pwl) > 0)  # GaiaXPy needs ascending pseudo-wavelength
-    assert np.allclose(pwl, wl_to_pwl('BP', wave, 'dr3'))
+    assert np.allclose(pwl, wl_to_pwl('BP', wave, 'dr4'))
     assert gb.get_sampling(None) == (None, None)
     with pytest.raises(ValueError):
         gb.get_sampling(np.linspace(300, 1100, 10))
     with pytest.raises(ValueError):
         gb.get_sampling(np.linspace(1000, 600, 10))
-    with pytest.raises(ValueError, match='dispersion relation of Gaia DR3'):
+    with pytest.raises(ValueError, match='dispersion relation of Gaia DR4'):
         gb.get_sampling(np.linspace(200, 400, 10), uncalibrated=True, xp='RP')
     for release in gb.RETRIEVAL_TYPES:  # default -u grid: GaiaXPy's, within each band's range
         for xp in ('BP', 'RP'):
@@ -337,7 +337,7 @@ def test_fits_units(archive, tmp_path):
         pd.DataFrame({'source_id': [1]}).to_csv(fname, index=False)
         gb.batch(fname, outputstyle='fits', anonymous=True, uncalibrated=uncalibrated,
                  sampling=np.linspace(650, 1000, 20))
-        header = fits.getheader(str(tmp_path / 'outputspectra' / 'GaiaDR3_1.fits'), 1)
+        header = fits.getheader(str(tmp_path / 'outputspectra' / 'GaiaDR4_1.fits'), 1)
         assert header['TUNIT1'] == 'nm' and header['SOURCEID'] == 1
         if uncalibrated:
             assert header['TUNIT2'] == header['TUNIT3'] == unit
@@ -349,7 +349,7 @@ def test_convert_bp_ascending(archive):
     stackdf, wave, failed = gb.download_xp([1, 2], uncalibrated=True, xp='BP', sampling=np.linspace(340, 640, 50))
     assert np.all(np.diff(wave) > 0)
     for flux in stackdf.flux:  # the fake flux is the pseudo-wavelength, so it should follow the wavelengths
-        assert np.allclose(flux, wl_to_pwl('BP', wave, 'dr3'))
+        assert np.allclose(flux, wl_to_pwl('BP', wave, 'dr4'))
     stackdf, wave, failed = gb.download_xp([1, 2], uncalibrated=True, xp='RP')  # default sampling
     assert np.all(np.diff(wave) > 0) and 630 < wave[0] and wave[-1] < 1025  # RP's range
 
@@ -371,7 +371,7 @@ def test_batch_saves(archive, tmp_path, outputstyle, namecol):
     assert failedcsv.source_id.tolist() == [NOXP] and failedcsv.reason.tolist() == [gb.NO_XP]
     outdir = tmp_path / 'outputspectra'
     files = sorted(os.listdir(outdir))
-    expected = ['alice', 'bob', 'charles'] if namecol else ['GaiaDR3_1', 'GaiaDR3_2', 'GaiaDR3_3']
+    expected = ['alice', 'bob', 'charles'] if namecol else ['GaiaDR4_1', 'GaiaDR4_2', 'GaiaDR4_3']
     assert files == [f'{name}.{outputstyle}' for name in expected]
     path = str(outdir / files[0])
     if outputstyle == 'txt':
@@ -403,20 +403,21 @@ def test_other_id_column(archive, tmp_path):
 
 
 @pytest.mark.network
-def test_live_archive(tmp_path):
+@pytest.mark.parametrize('release, nspectra', [('dr3', 2), ('dr4', 3)])  # the last source has no DR3 XP spectrum
+def test_live_archive(tmp_path, release, nspectra):
     fname = str(tmp_path / 'ids.csv')
     pd.DataFrame({'source_id': [138877256416618112, 142522579844473600, 923972363019345536]}).to_csv(fname,
                                                                                                      index=False)
-    combdf = gb.batch(fname, outputstyle='fits', anonymous=True)
-    assert combdf.flux.notna().sum() == 2 and combdf.attrs['incomplete'] == 0
-    assert len(os.listdir(tmp_path / 'outputspectra')) == 2
+    combdf = gb.batch(fname, outputstyle='fits', anonymous=True, release=release)
+    assert combdf.flux.notna().sum() == nspectra and combdf.attrs['incomplete'] == 0
+    assert len(os.listdir(tmp_path / 'outputspectra')) == nspectra
 
 
 BIG = 6917528443525529728  # a 19 digit source ID, which a float64 cannot hold exactly
 
 
 def test_read_ids():
-    values = pd.Series([str(BIG), None, 'Gaia DR3 138877256416618112', 'gaia dr3 5', 'abc', '1.3887e+17', ' 42 ',
+    values = pd.Series([str(BIG), None, 'Gaia DR4 138877256416618112', 'gaia dr4 5', 'abc', '1.3887e+17', ' 42 ',
                         '99999999999999999999'])
     ids = gb.read_ids(values)
     assert ids.iloc[0] == BIG and ids.iloc[2] == 138877256416618112 and ids.iloc[3] == 5 and ids.iloc[6] == 42
@@ -440,7 +441,7 @@ def test_release(monkeypatch, tmp_path, release, retrieval_type):
 
 def test_batch_blank_and_prefixed_ids(archive, tmp_path):
     fname = tmp_path / 'ids.csv'
-    fname.write_text(f'source_id,name\n{BIG},a\n,b\nGaia DR3 1001,c\nabc,d\n')
+    fname.write_text(f'source_id,name\n{BIG},a\n,b\nGaia DR4 1001,c\nabc,d\n')
     combdf = gb.batch(str(fname), anonymous=True)
     assert sorted(set(sum(archive.calls, []))) == [1001, BIG]  # the 19 digit ID survived a blank row exactly
     assert combdf.source_id.tolist()[0] == BIG and combdf.flux.notna().sum() == 2
@@ -475,7 +476,7 @@ def test_validate_inputs_before_download(archive, tmp_path):
     assert archive.calls == []  # nothing was downloaded for any of these
     nocsv = tmp_path / 'blank.csv'
     nocsv.write_text('source_id\nabc\n')
-    with pytest.raises(ValueError, match='No valid Gaia DR3 source IDs'):
+    with pytest.raises(ValueError, match='No valid Gaia DR4 source IDs'):
         gb.batch(str(nocsv), anonymous=True)
 
 
@@ -521,8 +522,8 @@ def test_x_without_u_warns(archive, tmp_path, monkeypatch, caplog):
 def test_object_names():
     ids = pd.Series([1, 2, 3, 4, 5, 6])
     names = pd.Series(['a/b c', None, 'dup', 'dup', ' ', '../x'])
-    assert gb.object_names(ids, names) == ['a_b_c', 'GaiaDR3_2', 'dup_3', 'dup_4', 'GaiaDR3_5', 'x']
-    assert gb.object_names(ids) == [f'GaiaDR3_{i}' for i in range(1, 7)]
+    assert gb.object_names(ids, names) == ['a_b_c', 'GaiaDR4_2', 'dup_3', 'dup_4', 'GaiaDR4_5', 'x']
+    assert gb.object_names(ids) == [f'GaiaDR4_{i}' for i in range(1, 7)]
 
 
 def test_batch_unsafe_and_duplicate_names(archive, tmp_path):
@@ -530,7 +531,7 @@ def test_batch_unsafe_and_duplicate_names(archive, tmp_path):
     fname.write_text('source_id,name\n1,a/b\n2,\n3,dup\n4,dup\n1,a/b\n')
     gb.batch(str(fname), namecol='name', outputstyle='fits', anonymous=True)
     files = sorted(os.listdir(tmp_path / 'outputspectra'))
-    assert files == ['GaiaDR3_2.fits', 'a_b.fits', 'dup_3.fits', 'dup_4.fits']  # source 1 listed twice, saved once
+    assert files == ['GaiaDR4_2.fits', 'a_b.fits', 'dup_3.fits', 'dup_4.fits']  # source 1 listed twice, saved once
     assert fits.getheader(str(tmp_path / 'outputspectra' / 'a_b.fits'), 1)['OBJECT'] == 'a/b'
 
 

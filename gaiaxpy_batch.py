@@ -53,7 +53,7 @@ ABORT_AFTER = 3  # chunks in a row failing every retry before the archive is tak
 
 # DataLink retrieval types of the mean XP spectra, as in GaiaXPy 3's gaiaxpy.core.server (not imported: internal)
 RETRIEVAL_TYPES = {'dr3': 'XP_CONTINUOUS', 'dr4': 'MEAN_SPECTRUM_XP'}
-DEFAULT_RELEASE = 'dr3'
+DEFAULT_RELEASE = 'dr4'
 GAIA_SERVER = 'https://gea.esac.esa.int/'
 
 ID_PATTERN = re.compile(r'^\s*(?:Gaia\s*)?(?:(DR\d)\s*)?(\d{1,19})\s*$', re.IGNORECASE)  # 123 or Gaia DR4 123
