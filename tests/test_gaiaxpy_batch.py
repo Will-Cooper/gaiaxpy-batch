@@ -652,6 +652,34 @@ def test_bulk(monkeypatch, tmp_path):
         gb.batch(str(fname), bulk=True, release='dr3')
 
 
+def test_bulk_large_ids(monkeypatch, tmp_path):
+    """19 digit IDs survive files without failures and files without wanted sources (float64 would round them)"""
+    big = 5408194644152797443
+    bulk = FakeBulk({'a': (big, big + 10), 'b': (1, 100)})  # b has none of the sources
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text(f'source_id\n{big}\n{big + 1}\n')
+    combdf = gb.batch(str(fname), bulk=True)
+    assert combdf.flux.notna().all() and combdf.attrs['incomplete'] == 0
+    assert not (tmp_path / 'ids_XP_spectra_failed.csv').exists() or \
+        pd.read_csv(tmp_path / 'ids_XP_spectra_failed.csv').empty
+
+
+def test_bulk_float_ids_refused(monkeypatch, tmp_path):
+    """Results saved with float source IDs (by version 0f06763 under pandas 3) are refused, not mismatched"""
+    bulk = FakeBulk({'a': (1, 100)})
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n5\n')
+    partdir = tmp_path / 'ids_XP_bulk'
+    partdir.mkdir()
+    pd.DataFrame({'source_id': [5.0], 'reason': [gb.NO_XP]}).to_parquet(partdir / 'a')
+    with pytest.raises(ValueError, match='float source IDs'):
+        gb.batch(str(fname), bulk=True)
+
+
 def test_bulk_resume(monkeypatch, tmp_path):
     bulk = FakeBulk({'a': (1, 100), 'b': (101, 200), 'c': (201, 300)}, broken={'b'})
     bulk.install(monkeypatch)
