@@ -630,8 +630,10 @@ def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int
                 tmp = os.path.join(partdir, f'{name}.sampling.npy')  # workers may write it at once: atomically
                 np.save(tmp, np.asarray(samplings[0], dtype=float))
                 os.replace(tmp, os.path.join(partdir, 'sampling.npy'))
-            done = pd.concat(res + [pd.DataFrame({'source_id': list(failed), 'reason': list(failed.values())})],
-                             ignore_index=True)
+            # typed even when empty: pandas 3 would otherwise make source_id float64, rounding 19 digit IDs
+            reasons = pd.DataFrame({'source_id': pd.array(list(failed), dtype='int64'),
+                                    'reason': pd.array(list(failed.values()), dtype='str')})
+            done = pd.concat(res + [reasons], ignore_index=True)
             done.to_parquet(part(url) + '.tmp')
             os.replace(part(url) + '.tmp', part(url))  # only complete results count as done
 
@@ -659,6 +661,9 @@ def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int
         socket.setdefaulttimeout(oldtimeout)
     parts = [pd.read_parquet(part(url)) for url in urls if os.path.exists(part(url))]
     done = pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=['source_id', 'reason'])
+    if len(done) and not pd.api.types.is_integer_dtype(done.source_id):
+        raise ValueError(f'{partdir} holds results with float source IDs, rounded by an earlier version of '
+                         f'gaiaxpy-batch: delete it and run again')
     spectra = done[done.reason.isna()] if 'reason' in done else done
     failed = {int(xid): reason for xid, reason in zip(done.source_id, done.reason) if isinstance(reason, str)}
     if wave is None and os.path.exists(os.path.join(partdir, 'sampling.npy')):
