@@ -326,7 +326,7 @@ def test_interrupt_keeps_finished(monkeypatch):
     def slow_after_first(ids, **options):  # otherwise one worker can finish all 20 chunks before the interrupt
         if len(server.calls) == 1:
             for _ in range(2):  # twice at once, as from timeout -s INT
-                os.kill(os.getpid(), signal.SIGINT)
+                signal.raise_signal(signal.SIGINT)
         if server.calls:
             time.sleep(0.2)
         return load(ids, **options)
@@ -946,7 +946,7 @@ def test_bulk_interrupt_resumes(monkeypatch, tmp_path):
     fname.write_text('source_id\n5\n150\n250\n')
 
     def interrupted(url, ids):
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         time.sleep(1.2)  # until it is noticed, so that the other files are not started
         return bulk.load(url, ids)
 
