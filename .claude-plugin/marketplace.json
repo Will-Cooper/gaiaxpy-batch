@@ -1,0 +1,14 @@
+{
+  "name": "gaiaxpy-batch",
+  "owner": {
+    "name": "Will Cooper"
+  },
+  "description": "Gaia spectra for Claude",
+  "plugins": [
+    {
+      "name": "gaiaxpy-batch",
+      "source": "./plugin",
+      "description": "Find Gaia sources and bulk download their BP/RP (XP) spectra from Gaia DR4 and DR3: calibrated mean spectra and epoch spectra, for one source or millions"
+    }
+  ]
+}

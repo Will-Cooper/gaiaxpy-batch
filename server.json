@@ -1,0 +1,43 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Will-Cooper/gaiaxpy-batch",
+  "title": "Gaia spectra",
+  "description": "Find Gaia sources and bulk download their DR4 and DR3 BP/RP (XP) spectra, mean and epoch",
+  "version": "2.1.0",
+  "websiteUrl": "https://github.com/Will-Cooper/gaiaxpy-batch",
+  "repository": {
+    "url": "https://github.com/Will-Cooper/gaiaxpy-batch",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "gaiaxpy-batch",
+      "version": "2.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "GAIA_USERNAME",
+          "description": "Gaia archive account, optional: allows larger requests",
+          "isRequired": false
+        },
+        {
+          "name": "GAIA_PASSWORD",
+          "description": "Password of the Gaia archive account",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

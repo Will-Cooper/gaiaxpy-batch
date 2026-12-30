@@ -28,7 +28,7 @@ jobs:
       run: ruff check .
 
     - name: Test (offline, the archive is mocked)
-      run: python -m pytest --cov=gaiaxpy_batch --cov-report=term-missing --cov-fail-under=95
+      run: python -m pytest --cov=gaiaxpy_batch --cov=gaiaxpy_batch_mcp --cov-report=term-missing --cov-fail-under=95
 
     - name: Command line
       run: |

@@ -1,0 +1,20 @@
+{
+  "name": "gaiaxpy-batch",
+  "displayName": "Gaia spectra",
+  "description": "Find Gaia sources and bulk download their BP/RP (XP) spectra from Gaia DR4 and DR3: calibrated mean spectra and epoch spectra, for one source or millions",
+  "author": {
+    "name": "Will Cooper"
+  },
+  "homepage": "https://github.com/Will-Cooper/gaiaxpy-batch",
+  "repository": "https://github.com/Will-Cooper/gaiaxpy-batch",
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "gaia",
+    "astronomy",
+    "spectra",
+    "spectroscopy",
+    "gaiaxpy",
+    "dr4",
+    "bp-rp"
+  ]
+}

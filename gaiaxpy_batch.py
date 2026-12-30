@@ -7,6 +7,7 @@ and the archive limits each request to 50 (anonymous) or 5000 (logged in) source
 This script downloads the mean XP spectra with astroquery in chunks, in parallel threads that each log in once,
 retries server-side failures with increasing waits, and passes the downloaded coefficients to GaiaXPy.
 The spectra are saved to csv and (optionally) per-object fits/txt files.
+gaiaxpy-batch mcp runs the MCP server, for AI assistants (see gaiaxpy_batch_mcp.py).
 With --epoch it saves the DR4 epoch spectra instead, uncalibrated, as one parquet table with a row per transit.
 """
 import argparse
@@ -35,7 +36,6 @@ from urllib.request import Request, urlopen
 from astropy.io import fits
 from astropy.table import Table
 from astroquery import log as astroquery_log
-from astroquery.gaia import GaiaClass
 import gaiaxpy
 from gaiaxpy import calibrate, convert, pwl_range, pwl_to_wl, wl_to_pwl
 import numpy as np
@@ -44,6 +44,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from tqdm import tqdm
+
+with redirect_stdout(sys.stderr):  # importing it prints the archive's notices, and stdout may be an MCP connection
+    from astroquery.gaia import GaiaClass
 
 __version__ = '2.1.0'  # the single source of the version, read by pyproject.toml
 
@@ -1312,6 +1315,10 @@ def main(argv: Optional[List[str]] = None):
     Command line entry point. Exits with status 0 if everything was downloaded (or has no XP spectrum), 1 if some
     sources could not be downloaded, and 2 if nothing could be downloaded or the inputs are wrong
     """
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ['mcp']:
+        from gaiaxpy_batch_mcp import main as mcp_main  # it imports this module
+        return mcp_main()
     kwargs = vars(sysargs(argv))
     fname, verbose = kwargs.pop('filename'), kwargs.pop('verbose')
     handler = logging.StreamHandler(sys.stderr)
