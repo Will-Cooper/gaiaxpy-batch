@@ -33,7 +33,7 @@ SIMBAD_SERVERS = ('simbad.cds.unistra.fr', 'simbad.idia.ac.za', 'simbad.harvard.
 SIMBAD_TIMEOUT = 15.  # seconds
 HEARTBEAT = 5.  # seconds between the signs of life of a download (the modification time of its json)
 DEAD_AFTER = 60.  # seconds without one before a download is taken to have been killed
-FIRST_WAIT = 20.  # seconds to wait for a new download, so that short ones and mistakes are reported at once
+WAIT = 20.  # seconds that a call waits for a download to finish: few enough for the time limits of clients
 LOG_LINES = 15
 QUERY_POLL = 2.  # seconds
 JOB_ENDS = ('COMPLETED', 'ERROR', 'ABORTED')  # phases of an archive job
@@ -245,10 +245,7 @@ def download_gaia_spectra(
     if sampling:
         args += ['-s', *sampling]
     _start(stem, args)
-    deadline = time.monotonic() + FIRST_WAIT
-    while _state(stem) == 'running' and time.monotonic() < deadline:
-        time.sleep(0.5)
-    return _describe(stem)
+    return _wait(stem)
 
 
 @server.tool(annotations=ToolAnnotations(title='Check a Gaia download', read_only_hint=True, open_world_hint=False))
@@ -256,10 +253,10 @@ def check_gaia_download(
         download: Annotated[str, Field(description='The download returned by download_gaia_spectra')]
 ) -> Dict[str, Any]:
     """
-    Progress of a download started with download_gaia_spectra, and its files once finished. Spectra take seconds to
-    tens of seconds per source when the archive is busy, so wait between checks in proportion.
+    Progress of a download started with download_gaia_spectra, and its files once finished. Waits up to 20 seconds for
+    it to finish. For long downloads, tell the user how far it is instead of checking again and again.
     """
-    return _describe(_known(download))
+    return _wait(_known(download))
 
 
 @server.tool(annotations=ToolAnnotations(title='Stop a Gaia download', read_only_hint=False, destructive_hint=False,
@@ -311,6 +308,14 @@ def _state(stem: str) -> Optional[str]:
     if status is not None:
         return STATES.get(status, 'failed')
     return 'running' if time.time() - os.path.getmtime(path) < DEAD_AFTER else 'killed'
+
+
+def _wait(stem: str) -> Dict[str, Any]:
+    """The description of a download when it finishes, or after WAIT if it is still running"""
+    deadline = time.monotonic() + WAIT
+    while _state(stem) == 'running' and time.monotonic() < deadline:
+        time.sleep(0.5)
+    return _describe(stem)
 
 
 def _describe(stem: str) -> Dict[str, Any]:

@@ -79,7 +79,7 @@ def popen(monkeypatch):
     """Records the background processes instead of starting them"""
     started = []
     monkeypatch.setattr(gm.subprocess, 'Popen', lambda command, **kwargs: started.append(command))
-    monkeypatch.setattr(gm, 'FIRST_WAIT', 0.)
+    monkeypatch.setattr(gm, 'WAIT', 0.)
     monkeypatch.delenv('GAIA_USERNAME', raising=False)
     return started
 
