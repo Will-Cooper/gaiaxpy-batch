@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -331,6 +332,10 @@ def test_versions_agree():
     assert listing['version'] == listing['packages'][0]['version'] == gb.__version__
     assert f'version: "{gb.__version__}"' in (root / 'CITATION.cff').read_text()
     assert f"mcp-name: {listing['name']} -->" in (root / 'README.md').read_text()
+    plugin = root / 'skill-plugin'
+    assert json.loads((plugin / '.claude-plugin' / 'plugin.json').read_text())['version'] == gb.__version__
+    skill = (plugin / 'skills' / 'get-gaia-spectra' / 'SKILL.md').read_text()
+    assert set(re.findall(r'gaiaxpy-batch(?:@|==)([\w.]+)', skill)) == {gb.__version__}
 
 
 @pytest.mark.network
