@@ -7,23 +7,29 @@ and the archive limits each request to 50 (anonymous) or 5000 (logged in) source
 This script downloads the mean XP spectra with astroquery in chunks, in parallel threads that each log in once,
 retries server-side failures with increasing waits, and passes the downloaded coefficients to GaiaXPy.
 The spectra are saved to csv and (optionally) per-object fits/txt files.
+With --epoch it saves the DR4 epoch spectra instead, uncalibrated, as one parquet table with a row per transit.
 """
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait as futures_wait
-from contextlib import redirect_stdout
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
+from functools import partial
 from getpass import getpass
 from io import BytesIO, StringIO
 import json
 import logging
 import os
+import queue
 import re
 import shutil
+import signal
 import socket
 import sys
 import tempfile
 import threading
-from typing import Callable, Dict, List, Optional, Tuple, Union
+import time
+from types import SimpleNamespace
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 from urllib.request import Request, urlopen
 
 from astropy.io import fits
@@ -35,6 +41,7 @@ from gaiaxpy import calibrate, convert, pwl_range, pwl_to_wl, wl_to_pwl
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
@@ -57,6 +64,12 @@ ABORT_AFTER = 3  # chunks in a row failing every retry before the archive is tak
 
 # DataLink retrieval types of the mean XP spectra, as in GaiaXPy 3's gaiaxpy.core.server (not imported: internal)
 RETRIEVAL_TYPES = {'dr3': 'XP_CONTINUOUS', 'dr4': 'MEAN_SPECTRUM_XP'}
+EPOCH_RETRIEVAL_TYPE = 'EPOCH_SPECTRUM_XP'  # DR4 only
+EPOCH_ARRAYS = {f'{band}_{name}': pa.list_(dtype) for band in ('bp', 'rp') for name, dtype in (  # array columns
+    ('pseudo_wavelength', pa.float32()), ('flux', pa.float32()), ('flux_error', pa.float32()),
+    ('masked_samples', pa.int16()))}
+EPOCH_CHUNKSIZE = 5  # the archive takes about 25 s per source for epoch spectra, and drops long requests
+EPOCH_BYTES = 160_000  # per source in the epoch table, measured (about 90 transits)
 DEFAULT_RELEASE = 'dr4'
 GAIA_SERVER = 'https://gea.esac.esa.int/'
 # DR4 bulk XP files: 139567 parquet files of ~13000 sources each, in source_id order (21 TB)
@@ -79,6 +92,9 @@ NOT_ATTEMPTED = 'not attempted'  # the downloads were stopped (archive unavailab
 CALIBRATION_FAILED = 'calibration failed'
 INVALID_ID = 'invalid source ID'
 INCOMPLETE = (DOWNLOAD_FAILED, NOT_ATTEMPTED)  # reasons worth trying again later
+
+# options of the mean spectra that mean nothing for the epoch spectra
+MEAN_ONLY_OPTIONS = ('sampling', 'truncate', 'outputstyle', 'table', 'namecol', 'uncalibrated', 'xp', 'bulk')
 
 DEFAULT_POINTS = {'dr3': 343, 'dr4': 685}  # wavelengths of GaiaXPy's default calibrate sampling
 CSV_BYTES = 16  # per flux or flux error value in a csv, measured
@@ -126,7 +142,8 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
                         help='With -u, which spectrum: BP or RP (default: RP)')
     parser.add_argument('-c', '--chunksize', type=int,
                         help=f'Number of source IDs per archive request (default: {ANONYMOUS_CHUNKSIZE} anonymous, '
-                             f'{LOGGED_IN_CHUNKSIZE} logged in; the archive allows up to 50 and 5000)')
+                             f'{LOGGED_IN_CHUNKSIZE} logged in, {EPOCH_CHUNKSIZE} with --epoch; the archive allows '
+                             f'up to 50 and 5000)')
     parser.add_argument('-w', '--workers', default=4, type=int,
                         help=f'Number of parallel archive requests (default: 4, at most {LOGGED_IN_MAX_WORKERS} '
                              f'when logged in)')
@@ -140,6 +157,10 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument('--bulk', action='store_true',
                         help='Read the spectra from the DR4 bulk files (21 TB, streamed: about 150 MB per worker '
                              'at a time) instead of asking the archive for them; for long lists. Resumes if run again')
+    parser.add_argument('--epoch', action='store_true',
+                        help='Download the DR4 epoch spectra (one BP and RP spectrum per transit, as the archive has '
+                             'them, not calibrated) to one parquet table with a row per transit, instead of the mean '
+                             'spectra. Resumes if run again')
     parser.add_argument('-a', '--anonymous', action='store_true',
                         help='Query the archive without logging in (otherwise uses $GAIA_USERNAME and '
                              '$GAIA_PASSWORD, or prompts)')
@@ -151,6 +172,13 @@ def sysargs(argv: Optional[List[str]] = None) -> argparse.Namespace:
     if (args.chunksize is not None and args.chunksize < 1) or args.workers < 1 or args.retries < 0 \
             or args.retry_delay < 0 or args.timeout <= 0:
         parser.error('-c and -w must be at least 1, --retries and --retry-delay at least 0, --timeout above 0')
+    if args.epoch:
+        unused = [f'--{name}' for name in MEAN_ONLY_OPTIONS if getattr(args, name)]
+        if unused:
+            parser.error(f'--epoch saves the spectra as the archive has them, so it cannot be used with '
+                         f'{", ".join(unused)}')
+        if args.release != 'dr4':
+            parser.error('--epoch is only available for Gaia DR4 (-r dr4)')
     if args.sampling is not None:
         args.sampling = parse_sampling(*args.sampling)
     return args
@@ -256,22 +284,27 @@ def _short(e: Exception) -> str:
 
 class Archive:
     """
-    Downloads mean XP spectra of a Gaia release from the archive with astroquery, using one session per thread
-    (each logged in once; username None for anonymous), and retrying server-side failures with increasing waits
+    Downloads the mean (or with epoch, the epoch) XP spectra of a Gaia release from the archive with astroquery,
+    using one session per thread (each logged in once; username None for anonymous), and retrying server-side
+    failures with increasing waits
     """
 
     def __init__(self, username: Optional[str] = None, password: Optional[str] = None, retries: int = RETRIES,
-                 delay: float = RETRY_DELAY, release: str = DEFAULT_RELEASE):
+                 delay: float = RETRY_DELAY, release: str = DEFAULT_RELEASE, epoch: bool = False):
         if retries < 0 or delay < 0:
             raise ValueError(f'retries ({retries}) and delay ({delay}) cannot be negative')
         if release not in RETRIEVAL_TYPES:
             raise ValueError(f'Release must be one of {tuple(RETRIEVAL_TYPES)}, not {release!r}')
+        if epoch and release != 'dr4':
+            raise ValueError('Epoch XP spectra are only available for Gaia DR4')
         self.release = release
+        self.epoch = epoch
         self.username = username
         self.password = password
         self.retries = retries
         self.delay = delay
-        self.stop = threading.Event()  # set when the archive is taken to be unavailable
+        self.stop = threading.Event()  # set when the archive is taken to be unavailable, or on Ctrl-C
+        self.interrupted = False  # by Ctrl-C
         self._local = threading.local()
 
     def session(self) -> GaiaClass:
@@ -317,17 +350,49 @@ class Archive:
                 log.warning(f'{what} failed ({_short(e)}), retrying in {wait:.0f} s ({attempt + 1}/{self.retries})')
                 self.stop.wait(wait)
 
-    def load(self, idlist: List[int]) -> Optional[pd.DataFrame]:
-        """Mean XP spectra of the source IDs, downloaded as GaiaXPy does; None if none of them have any"""
-        retrieval_type = RETRIEVAL_TYPES[self.release]
+    def load(self, idlist: List[int]) -> Union[pd.DataFrame, Table, None]:
+        """
+        Mean XP spectra of the source IDs, downloaded as GaiaXPy does, or their epoch spectra as an astropy table;
+        None if none of them have any
+        """
+        retrieval_type = EPOCH_RETRIEVAL_TYPE if self.epoch else RETRIEVAL_TYPES[self.release]
 
         def attempt():
-            result = self.session().load_data(ids=idlist, format='csv', data_release=f'Gaia {self.release.upper()}',
+            # csv has the arrays as text, which GaiaXPy reads for the mean spectra
+            result = self.session().load_data(ids=idlist, format='votable' if self.epoch else 'csv',
+                                              data_release=f'Gaia {self.release.upper()}',
                                               data_structure='DATAMODEL_GAIA', retrieval_type=retrieval_type,
                                               avoid_datatype_check=True)
             keys = [key for key in result if key.startswith(retrieval_type)]
-            return result[keys[0]][0].to_pandas() if keys else None
+            if not keys:
+                return None
+            return result[keys[0]][0].to_table() if self.epoch else result[keys[0]][0].to_pandas()
         return self.retry(attempt, f'Download of {len(idlist)} sources starting {idlist[0]}')
+
+
+def epoch_table(table: Table) -> pa.Table:
+    """
+    The archive's epoch spectra (one row per transit) as an arrow table, sorted by source and transit: the same
+    columns, with float arrays as float32 (as the archive has them), and the units and descriptions as metadata.
+    A transit without a BP or RP spectrum has empty arrays and null values for it
+    """
+    fields, arrays = [], []
+    for name in table.colnames:
+        column = table[name]
+        if column.dtype == object:  # an array per transit, typed by name: astropy makes empty ones float64
+            if name not in EPOCH_ARRAYS:
+                raise ValueError(f'Unexpected array column {name} in the epoch spectra')
+            values = [np.ma.filled(value, np.nan) if value.dtype.kind == 'f' else value for value in column]
+            if any(np.ma.is_masked(value) for value in values):  # astropy masks NaNs, integers have none
+                raise ValueError(f'Missing integers inside the arrays of {name}')
+            array = pa.array([np.ma.getdata(value) for value in values], type=EPOCH_ARRAYS[name])
+        else:
+            array = pa.array(np.ma.getdata(column), mask=np.ma.getmaskarray(column))
+        meta = {'unit': str(column.unit or ''), 'description': column.description or ''}
+        fields.append(pa.field(name, array.type, metadata={key: value for key, value in meta.items() if value}))
+        arrays.append(array)
+    return pa.table(arrays, schema=pa.schema(fields)).sort_by([('source_id', 'ascending'),
+                                                               ('transit_id', 'ascending')])
 
 
 Results = Tuple[List[pd.DataFrame], List[np.ndarray], Dict[int, str]]  # spectra, their samplings, failed IDs
@@ -373,9 +438,9 @@ def _usable(flux) -> bool:
     return arr.ndim == 1 and bool(np.isfinite(arr).any())
 
 
-def _process(idlist: List[int], archive: Archive, state: dict, pbar: tqdm, **kwargs) -> Results:
+def _process(idlist: List[int], archive: Archive, state: dict, pbar: tqdm, handle: Callable) -> Results:
     """
-    Downloads and calibrates a chunk of source IDs.
+    Downloads a chunk of source IDs and passes it to handle(source IDs, their spectra or None), which returns Results.
     If the archive says the chunk is too large, the chunk is split to the archive's limit and the limit is kept for
     the other chunks. A chunk failing with a bad request is split in half and each half tried again.
     Chunks that fail every retry are given up, and after several in a row the archive is taken to be unavailable.
@@ -383,14 +448,14 @@ def _process(idlist: List[int], archive: Archive, state: dict, pbar: tqdm, **kwa
     ('exhausted'), why the downloads were stopped ('abort') and a lock ('lock')
     """
     def pieces(size: int) -> Results:
-        return _merge([_process(idlist[i:i + size], archive, state, pbar, **kwargs)
+        return _merge([_process(idlist[i:i + size], archive, state, pbar, handle)
                        for i in range(0, len(idlist), size)])
 
     maxids = state['limit']
     if maxids is not None and len(idlist) > maxids:
         return pieces(maxids)
     try:
-        coeffs = archive.load(idlist)
+        spectra = archive.load(idlist)
     except FATAL_ERRORS:
         raise
     except ArchiveUnavailable as e:
@@ -427,46 +492,103 @@ def _process(idlist: List[int], archive: Archive, state: dict, pbar: tqdm, **kwa
         return pieces((len(idlist) + 1) // 2)
     with state['lock']:
         state['exhausted'] = 0
+    results = handle(idlist, spectra)
+    pbar.update(len(idlist))
+    return results
+
+
+def _calibrate_chunk(idlist: List[int], coeffs: Optional[pd.DataFrame], **kwargs) -> Results:
+    """Calibrates the downloaded spectra (None if there are none) of a chunk of source IDs"""
     if coeffs is None or not len(coeffs):
-        pbar.update(len(idlist))
         return [], [], dict.fromkeys(idlist, NO_XP)
     found = set(coeffs.source_id.astype(np.int64))
     frames, samplings, failed = _calibrate_rows(coeffs, **kwargs)
     failed.update({xid: NO_XP for xid in idlist if xid not in found})
-    pbar.update(len(idlist))
     return frames, samplings, failed
 
 
-def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int = 4,
-                username: Optional[str] = None, password: Optional[str] = None, retries: int = RETRIES,
-                retry_delay: Optional[float] = None, timeout: float = TIMEOUT,
-                **kwargs) -> Tuple[pd.DataFrame, np.ndarray, Dict[int, str]]:
+@contextmanager
+def _catch_interrupt() -> Iterator[SimpleNamespace]:
     """
-    Downloads XP spectra for a list of source IDs in chunks, in parallel threads, and calibrates them with GaiaXPy
-    (kwargs: release, sampling, truncate, uncalibrated, xp; retry_delay None for RETRY_DELAY).
-    Returns (source_id/flux/flux_error, ascending wavelengths [nm], {source ID: reason} for those without a spectrum).
+    While downloading, Ctrl-C only sets the time of the yielded namespace, for _completed to act on: as an exception
+    it could break any lock in use, and hang the script. A second Ctrl-C quits at once, unless it is within a second
+    of the first (e.g. timeout sends SIGINT to the process and then to its group)
+    """
+    interrupt = SimpleNamespace(time=None)
+
+    def handler(signum, frame):
+        if interrupt.time is None:
+            interrupt.time = time.monotonic()
+        elif time.monotonic() - interrupt.time > 1:
+            os._exit(130)
+
+    previous = signal.getsignal(signal.SIGINT)
+    # signals can only be handled in the main thread, and may be ignored on purpose (e.g. a shell's background job)
+    if threading.current_thread() is not threading.main_thread() or previous in (signal.SIG_IGN, None):
+        yield interrupt
+        return
+    signal.signal(signal.SIGINT, handler)
+    try:
+        yield interrupt
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+@contextmanager
+def _download_pool(workers: int, archive: Archive) -> Iterator[Tuple[ThreadPoolExecutor, SimpleNamespace]]:
+    """
+    A thread pool, and the namespace of _catch_interrupt, for _completed. An error inside the context stops the
+    downloads: those in progress are not waited for, and the others are not started
+    """
+    pool = ThreadPoolExecutor(max_workers=workers)
+    with _catch_interrupt() as interrupt:
+        try:
+            yield pool, interrupt
+        except BaseException:
+            archive.stop.set()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+
+def _completed(futures: List[Future], pool: ThreadPoolExecutor, archive: Archive,
+               interrupt: SimpleNamespace) -> Iterator[Future]:
+    """
+    Yields futures as they finish. On Ctrl-C (see _catch_interrupt) sets archive.interrupted and archive.stop, and
+    cancels the futures that have not started
+    """
+    finished = queue.SimpleQueue()
+    for future in futures:
+        future.add_done_callback(finished.put)  # called for cancelled ones too
+    left = len(futures)
+    while left:
+        if interrupt.time is not None and not archive.interrupted:
+            archive.interrupted = True
+            archive.stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            log.warning(f'Interrupted, waiting for {sum(future.running() for future in futures)} requests in progress '
+                        f'to finish (Ctrl-C again to quit without saving)')
+        try:
+            future = finished.get(timeout=1)
+        except queue.Empty:
+            continue  # look for an interrupt
+        left -= 1
+        if not future.cancelled():
+            yield future
+
+
+def _request_chunks(xpids: List[int], archive: Archive, handle: Callable, chunksize: int, workers: int,
+                    timeout: float) -> Tuple[Results, Optional[str]]:
+    """
+    Downloads the source IDs in chunks, in parallel threads, passing each to handle (see _process). Returns the
+    combined Results and why the downloads were stopped, if they were.
     While downloading, the working directory is a temporary one (astroquery writes files to it), the socket timeout
     is timeout, and stdout is hidden (GaiaXPy and astroquery print progress bars and raw error pages to it)
     """
-    xpids = list(dict.fromkeys(int(xid) for xid in xpids))  # unique, keeping order
-    if not xpids:
-        raise ValueError('No source IDs given')
-    kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
-    wave, gaiaxpy_sampling = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False),
-                                          kwargs['xp'], kwargs.get('release', DEFAULT_RELEASE))
-    kwargs['sampling'] = gaiaxpy_sampling
-    if username and workers > LOGGED_IN_MAX_WORKERS:
-        log.warning(f'The Gaia archive allows {LOGGED_IN_MAX_WORKERS} active jobs per user, '
-                    f'using {LOGGED_IN_MAX_WORKERS} workers')
-        workers = LOGGED_IN_MAX_WORKERS
-    if chunksize is None:  # the default, made smaller if needed to give every worker a chunk
-        chunksize = min(LOGGED_IN_CHUNKSIZE if username else ANONYMOUS_CHUNKSIZE, -(-len(xpids) // workers))
     xchunk = [xpids[i:i + chunksize] for i in range(0, len(xpids), chunksize)]
     workers = min(workers, len(xchunk))
     log.info(f'{len(xpids)} sources in {len(xchunk)} chunks of up to {chunksize}, using {workers} workers, '
-             f'{"logged in as " + username if username else "anonymously"}')
-    archive = Archive(username, password, retries, RETRY_DELAY if retry_delay is None else retry_delay,
-                      kwargs.get('release', DEFAULT_RELEASE))
+             f'{"logged in as " + archive.username if archive.username else "anonymously"}')
     state = dict(limit=None, exhausted=0, abort=None, lock=threading.Lock())
     res, samplings, failed = [], [], {}
     oldtimeout = socket.getdefaulttimeout()
@@ -476,49 +598,71 @@ def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int 
     oldcwd = os.getcwd()
     workdir = tempfile.mkdtemp(prefix='gaiaxpy_batch_')
     os.chdir(workdir)
-    collected = set()
-
-    def collect(future):
-        chunkres, chunksamp, chunkfailed = future.result()
-        res.extend(chunkres)
-        samplings.extend(chunksamp)
-        failed.update(chunkfailed)
-        collected.add(future)
-
     try:
-        with redirect_stdout(StringIO()), \
+        with redirect_stdout(StringIO()), _download_pool(workers, archive) as (pool, interrupt), \
                 tqdm(total=len(xpids), desc='Downloading XP spectra', unit='source', file=sys.stderr) as pbar:
-            pool = ThreadPoolExecutor(max_workers=workers)
-            futures = [pool.submit(_process, chunk, archive, state, pbar, **kwargs) for chunk in xchunk]
-            try:
-                for future in as_completed(futures):
-                    collect(future)
-            except KeyboardInterrupt:  # stop starting requests, keep what has finished
-                archive.stop.set()
-                state['abort'] = 'Interrupted, the remaining sources were not attempted'
-                pool.shutdown(wait=False, cancel_futures=True)
-                running = [future for future in futures if future.running()]
-                log.warning(f'Interrupted, waiting for {len(running)} requests in progress to finish '
-                            f'(Ctrl-C again to quit without saving)')
-                try:  # cancelled futures never count as done for wait()
-                    futures_wait([future for future in futures if not future.cancelled()])
-                except KeyboardInterrupt:
-                    os._exit(130)
-                for future in futures:
-                    if future not in collected and not future.cancelled():
-                        collect(future)
-            finally:
-                pool.shutdown(wait=False)
+            futures = [pool.submit(_process, chunk, archive, state, pbar, handle) for chunk in xchunk]
+            for future in _completed(futures, pool, archive, interrupt):
+                chunkres, chunksamp, chunkfailed = future.result()
+                res.extend(chunkres)
+                samplings.extend(chunksamp)
+                failed.update(chunkfailed)
     finally:
         socket.setdefaulttimeout(oldtimeout)
         os.chdir(oldcwd)
         shutil.rmtree(workdir, ignore_errors=True)
+    if archive.interrupted:
+        state['abort'] = 'Interrupted, the remaining sources were not attempted'
     if state['abort']:
         log.error(state['abort'])
-    if not res and state['abort']:
-        raise ArchiveUnavailable(state['abort'])
+    return (res, samplings, failed), state['abort']
+
+
+def _allowed_workers(workers: int, username: Optional[str]) -> int:
+    """The number of parallel requests, within the archive's limit for a logged in user"""
+    if username and workers > LOGGED_IN_MAX_WORKERS:
+        log.warning(f'The Gaia archive allows {LOGGED_IN_MAX_WORKERS} active jobs per user, '
+                    f'using {LOGGED_IN_MAX_WORKERS} workers')
+        return LOGGED_IN_MAX_WORKERS
+    return workers
+
+
+def download_xp(xpids: List[int], chunksize: Optional[int] = None, workers: int = 4,
+                username: Optional[str] = None, password: Optional[str] = None, retries: int = RETRIES,
+                retry_delay: Optional[float] = None, timeout: float = TIMEOUT,
+                **kwargs) -> Tuple[pd.DataFrame, np.ndarray, Dict[int, str]]:
+    """
+    Downloads XP spectra for a list of source IDs in chunks, in parallel threads, and calibrates them with GaiaXPy
+    (kwargs: release, sampling, truncate, uncalibrated, xp; retry_delay None for RETRY_DELAY).
+    Returns (source_id/flux/flux_error, ascending wavelengths [nm], {source ID: reason} for those without a spectrum)
+    """
+    xpids = list(dict.fromkeys(int(xid) for xid in xpids))  # unique, keeping order
+    if not xpids:
+        raise ValueError('No source IDs given')
+    kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
+    wave, gaiaxpy_sampling = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False),
+                                          kwargs['xp'], kwargs.get('release', DEFAULT_RELEASE))
+    kwargs['sampling'] = gaiaxpy_sampling
+    workers = _allowed_workers(workers, username)
+    if chunksize is None:  # the default, made smaller if needed to give every worker a chunk
+        chunksize = min(LOGGED_IN_CHUNKSIZE if username else ANONYMOUS_CHUNKSIZE, -(-len(xpids) // workers))
+    archive = Archive(username, password, retries, RETRY_DELAY if retry_delay is None else retry_delay,
+                      kwargs.get('release', DEFAULT_RELEASE))
+    (res, samplings, failed), abort = _request_chunks(xpids, archive, partial(_calibrate_chunk, **kwargs), chunksize,
+                                                      workers, timeout)
+    if not res and abort:
+        raise ArchiveUnavailable(abort)
     # e.g. chunks cancelled by an interruption
-    return _assemble(res, samplings, failed, wave, xpids, NOT_ATTEMPTED if state['abort'] else DOWNLOAD_FAILED)
+    return _assemble(res, samplings, failed, wave, xpids, NOT_ATTEMPTED if abort else DOWNLOAD_FAILED)
+
+
+def _nothing_found(failed: Dict[int, str]) -> Exception:
+    """The error to raise when no source has a spectrum, from the reasons"""
+    reasons = list(failed.values())
+    summary = ', '.join(f'{reasons.count(reason)} {reason}' for reason in sorted(set(reasons)))
+    if any(reason in INCOMPLETE for reason in reasons):
+        return ArchiveError(f'No XP spectra downloaded, {summary}')
+    return ValueError(f'No XP spectra found, {summary}')
 
 
 def _assemble(res: List[pd.DataFrame], samplings: List[np.ndarray], failed: Dict[int, str],
@@ -533,11 +677,7 @@ def _assemble(res: List[pd.DataFrame], samplings: List[np.ndarray], failed: Dict
         found.update(piece.source_id.astype(np.int64))
     failed = {xid: failed.get(xid, unknown) for xid in xpids if xid not in found}  # input order
     if not res:
-        reasons = list(failed.values())
-        summary = ', '.join(f'{reasons.count(reason)} {reason}' for reason in sorted(set(reasons)))
-        if any(reason in INCOMPLETE for reason in reasons):
-            raise ArchiveError(f'No XP spectra downloaded, {summary}')
-        raise ValueError(f'No XP spectra found, {summary}')
+        raise _nothing_found(failed)
     stackdf = pd.concat(res, ignore_index=True).drop_duplicates(subset='source_id')  # in case the archive repeats
     if wave is None:  # calibrate with default sampling, only known now
         wave = np.asarray(samplings[0], dtype=float)
@@ -547,6 +687,113 @@ def _assemble(res: List[pd.DataFrame], samplings: List[np.ndarray], failed: Dict
         for col in ('flux', 'flux_error'):
             stackdf[col] = [np.asarray(arr)[order] for arr in stackdf[col]]
     return stackdf, wave, failed
+
+
+def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Optional[int] = None,
+                    workers: int = 4, username: Optional[str] = None, password: Optional[str] = None,
+                    retries: int = RETRIES, retry_delay: float = RETRY_DELAY,
+                    timeout: float = TIMEOUT) -> Dict[int, str]:
+    """
+    Downloads the DR4 epoch XP spectra of a list of source IDs to the parquet table fnameout, one row per transit
+    (see epoch_table; not written if there are no spectra). Returns {source ID: reason} for those without spectra.
+    Sources already in fnameout stay there and are not downloaded again. Each finished request is kept in partdir
+    until it is in fnameout, so running again resumes
+    """
+    xpids = list(dict.fromkeys(int(xid) for xid in xpids))
+    if not xpids:
+        raise ValueError('No source IDs given')
+    fnameout, partdir = os.path.abspath(fnameout), os.path.abspath(partdir)  # the working directory changes
+    os.makedirs(partdir, exist_ok=True)
+
+    def save_part(idlist: List[int], spectra: Optional[Table]) -> Results:
+        try:
+            table = pa.table({'source_id': pa.array([], pa.int64())}) if spectra is None else epoch_table(spectra)
+        except ValueError as e:
+            raise ValueError(f'{e}, in the request for {", ".join(map(str, idlist))}') from e
+        # the IDs asked for, so that a rerun also skips the sources without epoch spectra
+        table = table.replace_schema_metadata({'sources': json.dumps(idlist)})
+        part = os.path.join(partdir, f'{idlist[0]}.parquet')
+        pq.write_table(table, part + '.tmp', compression='zstd')
+        os.replace(part + '.tmp', part)  # only complete requests count as done
+        return [], [], {}
+
+    finished = _finished_epochs(fnameout, partdir)
+    done = {xid for idlist in finished.values() for xid in idlist}
+    todo = [xid for xid in xpids if xid not in done]
+    if len(todo) < len(xpids):
+        log.info(f'{len(xpids) - len(todo)} of {len(xpids)} sources already done')
+    others = done.difference(xpids)
+    if others:  # perhaps removed from the list on purpose, or perhaps their IDs were damaged by a spreadsheet
+        log.warning(f'{len(others)} sources downloaded earlier (e.g. {min(others)}) are not in this list, '
+                    f'keeping them in {fnameout}')
+    if not todo and list(finished) == [fnameout]:  # nothing to add to the table
+        found = set(pc.unique(pq.read_table(fnameout, columns=['source_id'])['source_id']).to_pylist())
+        shutil.rmtree(partdir)
+        return {xid: NO_XP for xid in xpids if xid not in found}
+    # new parts, then a new table
+    check_space((len(todo) + len(xpids) + len(others)) * EPOCH_BYTES, os.path.dirname(fnameout))
+    failed, abort = {}, None
+    if todo:
+        workers = _allowed_workers(workers, username)
+        if chunksize is None:  # the default, made smaller if needed to give every worker a chunk
+            chunksize = min(EPOCH_CHUNKSIZE, -(-len(todo) // workers))
+        archive = Archive(username, password, retries, retry_delay, epoch=True)
+        (_, _, failed), abort = _request_chunks(todo, archive, save_part, chunksize, workers, timeout)
+    finished = _finished_epochs(fnameout, partdir)
+    done = {xid for idlist in finished.values() for xid in idlist}
+    found = _join_epochs(finished, fnameout)
+    unknown = NOT_ATTEMPTED if abort else DOWNLOAD_FAILED  # e.g. chunks cancelled by an interruption
+    failed = {xid: NO_XP if xid in done else failed.get(xid, unknown) for xid in xpids if xid not in found}
+    if found:
+        shutil.rmtree(partdir)  # everything is in the table
+    return failed
+
+
+def _finished_epochs(fnameout: str, partdir: str) -> Dict[str, List[int]]:
+    """The epoch table (if there is one) and the parts, with the source IDs that each was made from"""
+    files = [fnameout] if os.path.exists(fnameout) else []
+    files += sorted(os.path.join(partdir, name) for name in os.listdir(partdir) if name.endswith('.parquet'))
+    finished = {}
+    for file in files:
+        sources = (pq.read_schema(file).metadata or {}).get(b'sources')
+        if sources is None:
+            raise ValueError(f'{file} was not written by gaiaxpy-batch --epoch: move it away and run again')
+        finished[file] = json.loads(sources)
+    return finished
+
+
+def _join_epochs(finished: Dict[str, List[int]], fnameout: str) -> Set[int]:
+    """Joins the finished files (see _finished_epochs) into fnameout, a piece at a time; returns the IDs with rows"""
+    done = [xid for idlist in finished.values() for xid in idlist]
+    left, found, writer = set(done), set(), None
+    metadata = {'release': 'Gaia DR4', 'retrieval_type': EPOCH_RETRIEVAL_TYPE,
+                'sources': json.dumps(list(dict.fromkeys(done)))}
+    try:
+        for file, idlist in finished.items():
+            take = [xid for xid in idlist if xid in left]  # each source from one file only
+            left.difference_update(take)
+            with pq.ParquetFile(file) as parquet:
+                for i in range(parquet.num_row_groups):
+                    table = parquet.read_row_group(i)
+                    table = table.filter(pc.is_in(table['source_id'], value_set=pa.array(take, pa.int64())))
+                    if not len(table):
+                        continue
+                    if writer is None:
+                        writer = pq.ParquetWriter(fnameout + '.tmp', table.schema.with_metadata(metadata),
+                                                  compression='zstd')
+                    if not table.schema.equals(writer.schema):
+                        changed = {field.name for field in set(table.schema) ^ set(writer.schema)}
+                        raise ValueError(f'The archive has changed the columns of the epoch spectra '
+                                         f'({", ".join(sorted(changed)) or "their order"}): {file} does not match '
+                                         f'{list(finished)[0]}, move that away and run again')
+                    writer.write_table(table)
+                    found.update(pc.unique(table['source_id']).to_pylist())
+    finally:
+        if writer is not None:
+            writer.close()
+    if writer is not None:
+        os.replace(fnameout + '.tmp', fnameout)
+    return found
 
 
 def bulk_files() -> List[str]:
@@ -641,22 +888,18 @@ def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int
         log.info(f'{len(xpids)} sources, {len(urls) - len(todo)} of {len(urls)} bulk files already done, '
                  f'using {workers} workers')
         unfinished = 0
-        with redirect_stdout(StringIO()), \
-                tqdm(total=len(todo), desc='Reading bulk files', unit='file', file=sys.stderr) as pbar, \
-                ThreadPoolExecutor(max_workers=workers) as pool:
+        with redirect_stdout(StringIO()), _download_pool(workers, archive) as (pool, interrupt), \
+                tqdm(total=len(todo), desc='Reading bulk files', unit='file', file=sys.stderr) as pbar:
             futures = [pool.submit(work, url) for url in todo]
-            try:
-                for future in as_completed(futures):
-                    try:
-                        future.result()
-                    except ArchiveError as e:
-                        unfinished += 1
-                        log.error(str(e))
-                    pbar.update()
-            except KeyboardInterrupt:
-                archive.stop.set()
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
+            for future in _completed(futures, pool, archive, interrupt):
+                try:
+                    future.result()
+                except ArchiveError as e:
+                    unfinished += 1
+                    log.error(str(e))
+                pbar.update()
+        if archive.interrupted:  # the finished files are kept in partdir
+            raise KeyboardInterrupt
     finally:
         socket.setdefaulttimeout(oldtimeout)
     parts = [pd.read_parquet(part(url)) for url in urls if os.path.exists(part(url))]
@@ -865,6 +1108,15 @@ def unpack_main(argv: Optional[List[str]] = None):
         sys.exit(2)
 
 
+def save_failed(failed: Dict[Union[int, str], str], fnamefail: str):
+    """Saves {source ID: reason} to the failed csv, or removes an earlier one if nothing failed"""
+    if failed:
+        pd.DataFrame({'source_id': list(failed.keys()), 'reason': list(failed.values())}).to_csv(fnamefail,
+                                                                                               index=False)
+    elif os.path.exists(fnamefail):
+        os.remove(fnamefail)
+
+
 def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[Union[int, str], str]] = None,
          **kwargs):
     """
@@ -889,11 +1141,7 @@ def save(df: pd.DataFrame, fname: str, wave: np.ndarray, failed: Optional[Dict[U
         with np.printoptions(threshold=sys.maxsize, linewidth=sys.maxsize):  # full arrays, not numpy's summary
             df.to_csv(fnameout, index=False)
             dfcut.to_csv(fnamecut, index=False)
-    if failed:
-        pd.DataFrame({'source_id': list(failed.keys()), 'reason': list(failed.values())}).to_csv(fnamefail,
-                                                                                               index=False)
-    elif os.path.exists(fnamefail):
-        os.remove(fnamefail)
+    save_failed(failed or {}, fnamefail)
 
     if outputstyle is not None:
         save_objects(dfcut, wave, fpath, outputstyle, idcolname, namecol, kwargs.get('release', DEFAULT_RELEASE),
@@ -935,25 +1183,8 @@ def save_objects(df: pd.DataFrame, wave: np.ndarray, fpath: str, outputstyle: st
             hdu.writeto(objpath + '.fits', overwrite=True)
 
 
-def batch(fname: str, **kwargs) -> pd.DataFrame:
-    """
-    Downloads, calibrates and saves the XP spectra of the source IDs in a csv; kwargs are the long command line
-    options (sampling as an array). Returns the csv (source ID column as integers) with flux and flux_error added;
-    its attrs['incomplete'] is the number of sources that could not be downloaded (worth trying again later)
-    """
-    fname = os.path.abspath(fname)
-    idcolname = kwargs.get('idcolname', 'source_id')
-    release = kwargs.setdefault('release', DEFAULT_RELEASE)
-    validate_inputs(fname, idcolname, kwargs.get('namecol', None), kwargs.get('outputstyle', None),
-                    kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs.get('xp', None),
-                    release)
-    kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
-    bulk = kwargs.pop('bulk', False)
-    if bulk and release != 'dr4':
-        raise ValueError('--bulk is only available for Gaia DR4 (-r dr4)')
-    kwargs['username'], kwargs['password'] = get_credentials(kwargs.get('username', None),
-                                                             kwargs.get('password', None),
-                                                             kwargs.pop('anonymous', False) or bulk)
+def read_sources(fname: str, idcolname: str, release: str) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    """The input table with its source IDs as Int64 (missing where invalid), and {invalid ID: reason}"""
     df = read_input(fname, idcolname)
     ids = read_ids(df[idcolname], release)
     invalid = {'' if pd.isna(value) else str(value): INVALID_ID for value in df[idcolname][ids.isna()]}
@@ -969,6 +1200,37 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     df[idcolname] = ids
     if ids.isna().all():
         raise ValueError(f'No valid Gaia {release.upper()} source IDs in column {idcolname!r} of {fname}')
+    return df, invalid
+
+
+def _summary(reasons: List[str]) -> str:
+    """The number of sources failing for each reason, for log messages"""
+    return ''.join(f', {reasons.count(reason)} {reason}' for reason in sorted(set(reasons)))
+
+
+def batch(fname: str, **kwargs) -> pd.DataFrame:
+    """
+    Downloads, calibrates and saves the XP spectra of the source IDs in a csv; kwargs are the long command line
+    options (sampling as an array). Returns the csv (source ID column as integers) with flux and flux_error added;
+    its attrs['incomplete'] is the number of sources that could not be downloaded (worth trying again later)
+    """
+    if kwargs.pop('epoch', False):
+        raise ValueError('batch saves the mean spectra, use batch_epochs for the epoch spectra')
+    fname = os.path.abspath(fname)
+    idcolname = kwargs.get('idcolname', 'source_id')
+    release = kwargs.setdefault('release', DEFAULT_RELEASE)
+    validate_inputs(fname, idcolname, kwargs.get('namecol', None), kwargs.get('outputstyle', None),
+                    kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs.get('xp', None),
+                    release)
+    kwargs['xp'] = (kwargs.get('xp') or 'RP').upper()
+    bulk = kwargs.pop('bulk', False)
+    if bulk and release != 'dr4':
+        raise ValueError('--bulk is only available for Gaia DR4 (-r dr4)')
+    kwargs['username'], kwargs['password'] = get_credentials(kwargs.get('username', None),
+                                                             kwargs.get('password', None),
+                                                             kwargs.pop('anonymous', False) or bulk)
+    df, invalid = read_sources(fname, idcolname, release)
+    ids = df[idcolname]
     wave, _ = get_sampling(kwargs.get('sampling', None), kwargs.get('uncalibrated', False), kwargs['xp'], release)
     size = output_size(int(ids.notna().sum()), DEFAULT_POINTS[release] if wave is None else len(wave),
                        kwargs.get('outputstyle', None), kwargs.get('table', None))
@@ -982,11 +1244,10 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     combdf = pd.merge(df, stackdf, on=idcolname, how='left')
     failed = {**failed, **invalid}
     reasons = list(failed.values())
-    summary = ''.join(f', {reasons.count(reason)} {reason}' for reason in sorted(set(reasons)))
-    log.info(f'{len(stackdf)} of {len(stackdf) + len(failed)} sources have XP spectra{summary}')
-    partial = int(sum(np.isnan(np.asarray(flux, dtype=float)).any() for flux in stackdf.flux))
-    if partial:  # e.g. calibrated spectra of sources with only an RP spectrum are NaN below about 640 nm
-        log.warning(f'{partial} of the spectra are partial, NaN where a band is missing (e.g. below about 640 nm '
+    log.info(f'{len(stackdf)} of {len(stackdf) + len(failed)} sources have XP spectra{_summary(reasons)}')
+    npartial = int(sum(np.isnan(np.asarray(flux, dtype=float)).any() for flux in stackdf.flux))
+    if npartial:  # e.g. calibrated spectra of sources with only an RP spectrum are NaN below about 640 nm
+        log.warning(f'{npartial} of the spectra are partial, NaN where a band is missing (e.g. below about 640 nm '
                     f'for sources with only an RP spectrum, as for many very red sources): check for NaNs before '
                     f'integrating or fitting them')
     save(combdf, fname, wave, failed, **kwargs)
@@ -998,6 +1259,44 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     elif bulk:
         shutil.rmtree(partdir)  # everything is saved, the per-file results are no longer needed
     return combdf
+
+
+def batch_epochs(fname: str, idcolname: str = 'source_id', anonymous: bool = False, username: Optional[str] = None,
+                 password: Optional[str] = None, **kwargs) -> Tuple[str, Dict[Union[int, str], str]]:
+    """
+    Downloads the DR4 epoch XP spectra of the source IDs in a csv to <input>_XP_epochs.parquet, one row per transit
+    (kwargs: chunksize, workers, retries, retry_delay and timeout, as for download_epochs). Returns the name of the
+    table and {source ID: reason} for the sources without spectra, which are also saved to a csv
+    """
+    fname = os.path.abspath(fname)
+    validate_inputs(fname, idcolname)
+    username, password = get_credentials(username, password, anonymous)
+    df, invalid = read_sources(fname, idcolname, 'dr4')
+    ids = df[idcolname].dropna().unique().tolist()
+    stem = os.path.splitext(fname)[0] + '_XP_epochs'
+    fnameout, fnamefail, partdir = stem + '.parquet', stem + '_failed.csv', stem + '_parts'
+    # several failures in a row stop the downloads, so sources that failed before go last, the latest at the very end
+    before = {}
+    if os.path.exists(fnamefail):
+        table = pd.read_csv(fnamefail, dtype=str)
+        before = {xid: i for i, xid in enumerate(read_ids(table.source_id[table.reason == DOWNLOAD_FAILED]).dropna())}
+        ids.sort(key=lambda xid: before.get(xid, -1))
+    failed = download_epochs(ids, fnameout, partdir, username=username, password=password, **kwargs)
+    latest = {xid for xid, reason in failed.items() if reason == DOWNLOAD_FAILED}
+    failed = {xid: DOWNLOAD_FAILED if reason == NOT_ATTEMPTED and xid in before else reason  # still to be last
+              for xid, reason in sorted(failed.items(), key=lambda item: item[0] in latest)}
+    failed.update(invalid)
+    save_failed(failed, fnamefail)
+    if not os.path.exists(fnameout):
+        raise _nothing_found(failed)
+    reasons = list(failed.values())
+    log.info(f'{len(ids) + len(invalid) - len(failed)} of {len(ids) + len(invalid)} sources have epoch XP spectra'
+             f'{_summary(reasons)}: {pq.read_metadata(fnameout).num_rows} transits saved to {fnameout}')
+    incomplete = sum(reason in INCOMPLETE for reason in reasons)
+    if incomplete:
+        log.error(f'{incomplete} sources could not be downloaded, try them again later with the same command '
+                  f'(it resumes)')
+    return fnameout, failed
 
 
 class ConsoleFormatter(logging.Formatter):
@@ -1023,11 +1322,15 @@ def main(argv: Optional[List[str]] = None):
     astroquery_log.setLevel('INFO' if verbose else 'ERROR')
     astroquery_log.propagate = False  # astroquery has its own handler, don't print its messages twice
     try:
-        combdf = batch(fname, **kwargs)
+        if kwargs.pop('epoch'):
+            options = {key: value for key, value in kwargs.items() if key not in MEAN_ONLY_OPTIONS + ('release',)}
+            incomplete = any(reason in INCOMPLETE for reason in batch_epochs(fname, **options)[1].values())
+        else:
+            incomplete = batch(fname, **kwargs).attrs.get('incomplete')
     except (ArchiveError, OSError, ValueError) as e:
         log.error(str(e) if isinstance(e, ArchiveError) and 'downloaded' in str(e) else f'Nothing downloaded: {e}')
         sys.exit(2)
-    if combdf.attrs.get('incomplete'):
+    if incomplete:
         sys.exit(1)
 
 

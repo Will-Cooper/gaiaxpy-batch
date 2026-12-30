@@ -4,6 +4,8 @@
 For GaiaXPy 3.0.0 and Gaia DR4.
 
 ### Added
+- `--epoch`: downloads the DR4 epoch XP spectra to one parquet table, one row per transit, with the archive's columns
+  as they are (not calibrated). Each finished request is kept, so that running the same command again resumes.
 - `--bulk`: reads the DR4 spectra from the archive's bulk parquet files (139 567 files, 21 TB) instead of asking
   the archive, for long lists or when the archive is overloaded. Files without any of the sources are skipped from
   their footers, the others are streamed through memory (nothing from them is saved to disk), and the results of
@@ -19,6 +21,9 @@ For GaiaXPy 3.0.0 and Gaia DR4.
   as GaiaXPy 3 does (`MEAN_SPECTRUM_XP`), and calibrated or converted with the DR4 models.
 - The FITS files have a `RELEASE` header keyword; default object names are `GaiaDR4_<id>` or `GaiaDR3_<id>`.
 - `examples/find_ids.adql` queries DR4 (`gaiadr4.xp_summary`).
+
+### Fixed
+- Two interrupts in quick succession (e.g. from `timeout -s INT`) could hang the script or lose what had finished.
 
 ### Changed
 - `pyarrow` is a direct dependency (it already came with GaiaXPy 3).
