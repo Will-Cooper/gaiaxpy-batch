@@ -48,7 +48,7 @@ from tqdm import tqdm
 with redirect_stdout(sys.stderr):  # importing it prints the archive's notices, and stdout may be an MCP connection
     from astroquery.gaia import GaiaClass
 
-__version__ = '2.1.0'  # the single source of the version, read by pyproject.toml
+__version__ = '2.2.0'  # the single source of the version, read by pyproject.toml
 
 log = logging.getLogger('gaiaxpy_batch')
 

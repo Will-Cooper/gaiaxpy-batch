@@ -59,7 +59,7 @@ Type the commands into a terminal (on Windows, the "Miniforge Prompt" installed 
    ```bash
    gaiaxpy-batch --version
    ```
-   which prints the versions, e.g. `gaiaxpy-batch 2.1.0 (GaiaXPy 3.0.0)`.
+   which prints the versions, e.g. `gaiaxpy-batch 2.2.0 (GaiaXPy 3.0.0)`.
 6. **Run the example**, five sources, without logging in:
    ```bash
    gaiaxpy-batch -a -f examples/example_ids.csv -n name -o fits

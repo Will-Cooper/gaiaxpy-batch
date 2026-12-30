@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0 (2026-12-30)
 
 ### Added
 - `gaiaxpy-batch mcp`: an MCP server, with which AI assistants such as Claude can find Gaia sources by name, convert
