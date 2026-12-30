@@ -2,6 +2,7 @@
 Tests for gaiaxpy_batch. The archive (astroquery) and GaiaXPy are mocked out except for the tests marked network,
 which are deselected by default (run them with pytest -m network).
 """
+from io import BytesIO
 import logging
 import os
 import signal
@@ -735,7 +736,6 @@ def test_bulk_resume(monkeypatch, tmp_path):
 def test_bulk_http(monkeypatch):
     import io
     import pyarrow as pa
-    import pyarrow.parquet as pq
     buffer = io.BytesIO()  # a small parquet file of two row groups, as the bulk files are
     pq.write_table(pa.table({'source_id': np.arange(10, 30, dtype=np.int64), 'x': np.arange(20.)}), buffer,
                    row_group_size=10)
@@ -766,7 +766,6 @@ def test_bulk_http(monkeypatch):
 def test_table(archive, tmp_path, table):
     import json
     import pyarrow.parquet as pq
-    fname = tmp_path / 'ids.csv'
     fname.write_text(f'source_id,name\n{BIG},a\n2,b\n850,c\n')
     wave = np.linspace(650, 1000, 20)
     combdf = gb.batch(str(fname), anonymous=True, table=table, sampling=wave)
@@ -882,11 +881,80 @@ def test_epochs_resume(monkeypatch, tmp_path):
 
 
 def test_epochs_resume_other_list(monkeypatch, tmp_path):
-    install(monkeypatch)
+    server, _ = install(monkeypatch)
     out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
     gb.download_epochs([1, 2], out, parts)
+    server.calls = []
     assert gb.download_epochs([2, 3], out, parts) == {}
-    assert set(pd.read_parquet(out).source_id) == {2, 3}
+    assert server.calls == [[3]] and list(pd.read_parquet(out).source_id) == [2] * 3 + [3] * 3
+
+
+def test_epochs_parts_left_behind(monkeypatch, tmp_path):
+    install(monkeypatch)
+    out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
+    with monkeypatch.context() as m:  # killed after writing the table, before deleting the parts
+        m.setattr(gb.shutil, 'rmtree', lambda *args, **kwargs: None)
+        gb.download_epochs([1, 2], out, parts, chunksize=2)
+    assert os.listdir(parts)
+    gb.download_epochs([1, 2, 3], out, parts)
+    assert list(pd.read_parquet(out).source_id) == [1] * 3 + [2] * 3 + [3] * 3  # no transit twice
+
+
+def test_epochs_rerun_keeps_table(monkeypatch, tmp_path):
+    server, _ = install(monkeypatch)
+    fname = epoch_input(tmp_path, [1, 2, NOXP])
+    options = dict(anonymous=True, chunksize=1, workers=1, retries=0)
+    fnameout, _ = gb.batch_epochs(fname, **options)
+    server.calls, server.down_after = [], 0  # the archive goes down
+    assert gb.batch_epochs(fname, **options)[1] == {NOXP: gb.NO_XP} and not server.calls
+    epoch_input(tmp_path, [1, 2, NOXP, 3])
+    assert gb.batch_epochs(fname, **options)[1] == {NOXP: gb.NO_XP, 3: gb.DOWNLOAD_FAILED}
+    assert set(pd.read_parquet(fnameout).source_id) == {1, 2}
+    pd.DataFrame({'source_id': [1]}).to_parquet(fnameout)
+    with pytest.raises(ValueError, match='not written by'):
+        gb.batch_epochs(fname, **options)
+
+
+def test_epochs_failures_go_last(monkeypatch, tmp_path):
+    server, _ = install(monkeypatch)
+    load, always = server.load, {2, 3, 4}
+
+    def failing(ids, **options):
+        if always & set(ids):
+            raise OSError('Error 500:\nServer error')
+        return load(ids, **options)
+
+    server.load = failing
+    fname = epoch_input(tmp_path, range(1, 9))
+    options = dict(anonymous=True, chunksize=1, workers=1, retries=0)
+    assert set(gb.batch_epochs(fname, **options)[1]) == set(range(2, 9))  # stops after three failures
+    fnameout, failed = gb.batch_epochs(fname, **options)
+    assert set(failed) == always and set(pd.read_parquet(fnameout).source_id) == {1, 5, 6, 7, 8}
+
+
+def test_epochs_space(monkeypatch, tmp_path):
+    install(monkeypatch)
+    sizes = []
+    monkeypatch.setattr(gb, 'check_space', lambda size, directory: sizes.append(size / gb.EPOCH_BYTES))
+    for ids in ([1, 2], [1, 2, 3]):
+        gb.download_epochs(ids, str(tmp_path / 'out.parquet'), str(tmp_path / 'parts'))
+    assert sizes == [4, 4]  # the parts of the new sources, and the table
+
+
+def test_epoch_table_nan():
+    def read(flux, masked):
+        fields = ''.join(f'<FIELD name="{name}" datatype="{kind}"/>' for name, kind in (
+            ('source_id', 'long'), ('transit_id', 'long'), ('rp_flux', 'float" arraysize="*'),
+            ('rp_masked_samples', 'short" arraysize="*')))
+        cells = ''.join(f'<TD>{cell}</TD>' for cell in (BIG + 1, 5, flux, masked))
+        xml = f'<VOTABLE version="1.3"><RESOURCE><TABLE>{fields}<DATA><TABLEDATA><TR>{cells}</TR></TABLEDATA></DATA>' \
+              f'</TABLE></RESOURCE></VOTABLE>'
+        return gb.epoch_table(Table.read(BytesIO(xml.encode()), format='votable'))
+    table = read('1 NaN 3', '')
+    flux = table['rp_flux'].to_pylist()[0]
+    assert flux[0] == 1 and np.isnan(flux[1]) and flux[2] == 3
+    assert table['source_id'].to_pylist() == [BIG + 1] and table['rp_masked_samples'].to_pylist() == [[]]
+    assert read('1 2 3', '0 2')['rp_masked_samples'].to_pylist() == [[0, 2]]
 
 
 def test_epochs_nothing(monkeypatch, tmp_path):
@@ -916,6 +984,7 @@ def test_epochs_main(monkeypatch, tmp_path):
     fname = epoch_input(tmp_path, range(1, 13))
     gb.main(['-f', fname, '--epoch', '-a', '-w', '2'])
     assert sorted(len(call) for call in server.calls) == [2, 5, 5]
+    os.remove(tmp_path / 'ids_XP_epochs.parquet')  # download again
     server.down_after = server.successes + 1
     with pytest.raises(SystemExit) as e:
         gb.main(['-f', fname, '--epoch', '-a', '-w', '1', '--retries', '0'])

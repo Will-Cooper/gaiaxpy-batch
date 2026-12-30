@@ -382,9 +382,10 @@ def epoch_table(table: Table) -> pa.Table:
         if column.dtype == object:  # an array per transit, typed by name: astropy makes empty ones float64
             if name not in EPOCH_ARRAYS:
                 raise ValueError(f'Unexpected array column {name} in the epoch spectra')
-            if any(np.ma.is_masked(value) for value in column):
-                raise ValueError(f'Missing values inside the arrays of {name}')
-            array = pa.array([np.ma.getdata(value) for value in column], type=EPOCH_ARRAYS[name])
+            values = [np.ma.filled(value, np.nan) if value.dtype.kind == 'f' else value for value in column]
+            if any(np.ma.is_masked(value) for value in values):  # astropy masks NaNs, integers have none
+                raise ValueError(f'Missing integers inside the arrays of {name}')
+            array = pa.array([np.ma.getdata(value) for value in values], type=EPOCH_ARRAYS[name])
         else:
             array = pa.array(np.ma.getdata(column), mask=np.ma.getmaskarray(column))
         meta = {'unit': str(column.unit or ''), 'description': column.description or ''}
@@ -681,8 +682,8 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
                     timeout: float = TIMEOUT) -> Dict[int, str]:
     """
     Downloads the DR4 epoch XP spectra of a list of source IDs to the parquet table fnameout, one row per transit
-    (see epoch_table). Returns {source ID: reason} for those without spectra. Each finished request is kept in
-    partdir, so that running again resumes; batch_epochs deletes partdir once everything is done
+    (see epoch_table). Returns {source ID: reason} for those without spectra. Sources already in fnameout are not
+    downloaded again. Each finished request is kept in partdir until it is in fnameout, so running again resumes
     """
     xpids = list(dict.fromkeys(int(xid) for xid in xpids))
     if not xpids:
@@ -699,14 +700,11 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
         os.replace(part + '.tmp', part)  # only complete requests count as done
         return [], [], {}
 
-    def finished() -> Dict[str, List[int]]:
-        parts = sorted(os.path.join(partdir, name) for name in os.listdir(partdir) if name.endswith('.parquet'))
-        return {part: json.loads(pq.read_schema(part).metadata[b'sources']) for part in parts}
-
-    done = {xid for idlist in finished().values() for xid in idlist}
+    done = {xid for idlist in _finished_epochs(fnameout, partdir).values() for xid in idlist}
     todo = [xid for xid in xpids if xid not in done]
     if len(todo) < len(xpids):
         log.info(f'{len(xpids) - len(todo)} of {len(xpids)} sources already done')
+    check_space((len(todo) + len(xpids)) * EPOCH_BYTES, os.path.dirname(fnameout))  # new parts, then a new table
     failed, abort = {}, None
     if todo:
         workers = _allowed_workers(workers, username)
@@ -714,30 +712,54 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
             chunksize = min(EPOCH_CHUNKSIZE, -(-len(todo) // workers))
         archive = Archive(username, password, retries, retry_delay, epoch=True)
         (_, _, failed), abort = _request_chunks(todo, archive, save_part, chunksize, workers, timeout)
-    parts = finished()
-    done = {xid for idlist in parts.values() for xid in idlist}
-    found = _join_parts(list(parts), fnameout, xpids)
+    finished = _finished_epochs(fnameout, partdir)
+    done = {xid for idlist in finished.values() for xid in idlist}
+    found = _join_epochs(finished, fnameout, xpids)
     unknown = NOT_ATTEMPTED if abort else DOWNLOAD_FAILED  # e.g. chunks cancelled by an interruption
     failed = {xid: NO_XP if xid in done else failed.get(xid, unknown) for xid in xpids if xid not in found}
     if not found:
         raise ArchiveUnavailable(abort) if abort else _nothing_found(failed)
+    shutil.rmtree(partdir)  # everything is in the table
     return failed
 
 
-def _join_parts(parts: List[str], fnameout: str, xpids: List[int]) -> Set[int]:
-    """Joins the rows of the source IDs in the epoch parts into fnameout, a part at a time; returns the IDs found"""
-    wanted, found, writer = pa.array(xpids, pa.int64()), set(), None
+def _finished_epochs(fnameout: str, partdir: str) -> Dict[str, List[int]]:
+    """The epoch table (if there is one) and the parts, with the source IDs that each was made from"""
+    files = [fnameout] if os.path.exists(fnameout) else []
+    files += sorted(os.path.join(partdir, name) for name in os.listdir(partdir) if name.endswith('.parquet'))
+    finished = {}
+    for file in files:
+        sources = (pq.read_schema(file).metadata or {}).get(b'sources')
+        if sources is None:
+            raise ValueError(f'{file} was not written by gaiaxpy-batch --epoch: move it away and run again')
+        finished[file] = json.loads(sources)
+    return finished
+
+
+def _join_epochs(finished: Dict[str, List[int]], fnameout: str, xpids: List[int]) -> Set[int]:
+    """
+    Joins the rows of the source IDs in the finished files (see _finished_epochs) into fnameout, a piece at a time;
+    returns the IDs with rows
+    """
+    left, found, writer = set(xpids), set(), None  # the input list may have changed since the files were written
+    done = [xid for idlist in finished.values() for xid in idlist if xid in left]
+    metadata = {'release': 'Gaia DR4', 'retrieval_type': EPOCH_RETRIEVAL_TYPE,
+                'sources': json.dumps(list(dict.fromkeys(done)))}
     try:
-        for part in parts:
-            table = pq.read_table(part)
-            table = table.filter(pc.is_in(table['source_id'], value_set=wanted))  # the input list may have changed
-            if not len(table):
-                continue
-            if writer is None:
-                schema = table.schema.with_metadata({'release': 'Gaia DR4', 'retrieval_type': EPOCH_RETRIEVAL_TYPE})
-                writer = pq.ParquetWriter(fnameout + '.tmp', schema, compression='zstd')
-            writer.write_table(table)
-            found.update(pc.unique(table['source_id']).to_pylist())
+        for file, idlist in finished.items():
+            take = [xid for xid in idlist if xid in left]  # each source from one file only
+            left.difference_update(take)
+            with pq.ParquetFile(file) as parquet:
+                for i in range(parquet.num_row_groups):
+                    table = parquet.read_row_group(i)
+                    table = table.filter(pc.is_in(table['source_id'], value_set=pa.array(take, pa.int64())))
+                    if not len(table):
+                        continue
+                    if writer is None:
+                        writer = pq.ParquetWriter(fnameout + '.tmp', table.schema.with_metadata(metadata),
+                                                  compression='zstd')
+                    writer.write_table(table)
+                    found.update(pc.unique(table['source_id']).to_pylist())
     finally:
         if writer is not None:
             writer.close()
@@ -1224,7 +1246,10 @@ def batch_epochs(fname: str, idcolname: str = 'source_id', anonymous: bool = Fal
     ids = df[idcolname].dropna().unique().tolist()
     stem = os.path.splitext(fname)[0] + '_XP_epochs'
     fnameout, fnamefail, partdir = stem + '.parquet', stem + '_failed.csv', stem + '_parts'
-    check_space(2 * len(ids) * EPOCH_BYTES, os.path.dirname(fname))  # the parts, then the table
+    if os.path.exists(fnamefail):  # last time's failures go last: several in a row stop the downloads
+        before = pd.read_csv(fnamefail, dtype=str)
+        before = set(read_ids(before.source_id[before.reason == DOWNLOAD_FAILED]).dropna())
+        ids.sort(key=lambda xid: xid in before)
     failed = {**download_epochs(ids, fnameout, partdir, username=username, password=password, **kwargs), **invalid}
     save_failed(failed, fnamefail)
     reasons = list(failed.values())
@@ -1234,8 +1259,6 @@ def batch_epochs(fname: str, idcolname: str = 'source_id', anonymous: bool = Fal
     if incomplete:
         log.error(f'{incomplete} sources could not be downloaded, try them again later with the same command '
                   f'(it resumes)')
-    else:
-        shutil.rmtree(partdir)  # everything is in the table
     return fnameout, failed
 
 

@@ -209,9 +209,12 @@ gaiaxpy-batch -f mysourceids.csv --epoch
 * **It is slow**: the archive took about 25 s per source in December 2026, so about 8 sources a minute with the default
   four workers. Requests are small (5 sources, `-c`) because the archive drops long ones. There are no bulk files of
   epoch spectra.
-* **It resumes.** Each finished request is kept in `mysourceids_XP_epochs_parts/`, so running the same command again
-  only asks for the rest. The folder is deleted once everything is downloaded. Sources without epoch spectra, or
-  that failed, are listed in `mysourceids_XP_epochs_failed.csv` with the reason.
+* **It resumes.** Each finished request is saved as it arrives (in `mysourceids_XP_epochs_parts/` until the run ends),
+  and sources already in the table are not downloaded again, so running the same command again only asks for the rest,
+  also after adding sources to your list. Sources you remove from the list are removed from the table. To download
+  everything again, delete the table.
+* Sources without epoch spectra, or that failed, are listed in `mysourceids_XP_epochs_failed.csv` with the reason.
+  If some fail every time, try `-c 1`: one bad source fails its whole request.
 * Only the options for the input, login and requests apply (`-f`, `-i`, `-a`, `-c`, `-w`, `--retries`,
   `--retry-delay`, `--timeout`, `-v`); others, such as `-s` or `-o`, are refused.
 
