@@ -1,6 +1,7 @@
 # GaiaXPy - Batch
 Download the Gaia DR4 (or DR3) BP/RP ("XP") spectra of a list of sources, however long, and save them as
-csv tables and, if you like, one FITS or txt file per object.
+csv tables and, if you like, one FITS or txt file per object. It can also download the DR4
+[epoch spectra](#epoch-spectra---epoch), one per transit.
 You give it a csv file of Gaia source IDs; it fetches the spectra from the
 [Gaia archive](https://gea.esac.esa.int/archive/) and turns them into flux against wavelength with
 [GaiaXPy](https://github.com/gaia-dpci/GaiaXPy), the official Gaia tool for XP spectra.
@@ -10,6 +11,7 @@ Contents:
 [Your list of sources](#your-list-of-sources) ·
 [Logging in](#logging-in) ·
 [Examples](#examples) ·
+[Epoch spectra](#epoch-spectra---epoch) ·
 [What you get](#what-you-get) ·
 [All the options](#all-the-options) ·
 [Troubleshooting](#troubleshooting) ·
@@ -188,6 +190,46 @@ gaiaxpy-batch -f mysourceids.vot --bulk -s linspace 600 1050 120
   in between is refused, as the spectra would not match: use the same options, or delete the folder to start again.
 * Only Gaia DR4 (`-r dr4`, the default) has these files.
 
+## Epoch spectra (`--epoch`)
+Gaia observed each source many times, and DR4 has the BP and RP spectrum of every transit (about 90 per source).
+`--epoch` downloads these instead of the mean spectra:
+```bash
+gaiaxpy-batch -f mysourceids.csv --epoch
+```
+* **One table**, `mysourceids_XP_epochs.parquet`, with **one row per transit**, sorted by time within each source.
+  It has every column of the archive under the archive's names, among them `source_id`, `transit_id`, and for each
+  of `bp_` and `rp_`: `obs_time`, `pseudo_wavelength`, `flux` and `flux_error` (arrays of 60 samples),
+  `masked_samples`, `gate` and the CCD flags. The units and descriptions are in the parquet metadata.
+* **They are as the archive has them**: internal fluxes (electron/s) against pseudo-wavelength, not calibrated and
+  not resampled. That is enough to compare the transits of one source with each other. To go further,
+  `gaiaxpy.load_epoch_spectra('mysourceids_XP_epochs.parquet')` reads the table into GaiaXPy, whose epoch
+  calibration also needs an instrument calibration file.
+* Samples that DR4 masked are kept, and `masked_samples` has their positions (counting from 0).
+  A transit without a BP or RP spectrum has empty arrays and no time for it.
+* **It is slow**: the archive took about 25 s per source in December 2026, so about 8 sources a minute with the default
+  four workers. Requests are small (5 sources, `-c`) because the archive drops long ones. There are no bulk files of
+  epoch spectra.
+* **It resumes.** Each finished request is kept in `mysourceids_XP_epochs_parts/`, so running the same command again
+  only asks for the rest. The folder is deleted once everything is downloaded. Sources without epoch spectra, or
+  that failed, are listed in `mysourceids_XP_epochs_failed.csv` with the reason.
+* Only the options for the input, login and requests apply (`-f`, `-i`, `-a`, `-c`, `-w`, `--retries`,
+  `--retry-delay`, `--timeout`, `-v`); others, such as `-s` or `-o`, are refused.
+
+For example, the RP spectra of one source against wavelength, without the masked samples:
+```python
+import numpy as np
+import pandas as pd
+from gaiaxpy import pwl_range, pwl_to_wl
+
+epochs = pd.read_parquet('mysourceids_XP_epochs.parquet')
+low, high = sorted(pwl_range('RP', 'dr4'))  # the samples at the ends are outside the band
+for _, transit in epochs[epochs.source_id == 6727514073835183872].iterrows():
+    good = (transit.rp_pseudo_wavelength >= low) & (transit.rp_pseudo_wavelength <= high)
+    good[transit.rp_masked_samples] = False
+    wave = pwl_to_wl('RP', transit.rp_pseudo_wavelength[good], 'dr4')  # nm
+    flux, error = transit.rp_flux[good], transit.rp_flux_error[good]
+```
+
 ## What you get
 For an input `mysourceids.csv` (or `.vot`), next to it:
 
@@ -312,8 +354,9 @@ gaiaxpy-batch -f FILE [options]
 | `-u`, `--uncalibrated` | the uncalibrated BP or RP spectrum (`gaiaxpy.convert`) instead of the calibrated one (`gaiaxpy.calibrate`) |
 | `-x BP` or `-x RP`, `--xp` | with `-u`, which band (default RP) |
 | `--bulk` | read the spectra from the DR4 bulk files instead (see [Long lists](#long-lists-the-bulk-files---bulk)) |
+| `--epoch` | the DR4 epoch spectra, one row per transit (see [Epoch spectra](#epoch-spectra---epoch)) |
 | `-a`, `--anonymous` | do not log in (50 sources per request) |
-| `-c N`, `--chunksize` | source IDs per request (default 50 anonymous, 1000 logged in; the archive allows up to 50 and 5000) |
+| `-c N`, `--chunksize` | source IDs per request (default 50 anonymous, 1000 logged in, 5 with `--epoch`; the archive allows up to 50 and 5000) |
 | `-w N`, `--workers` | requests at the same time (default 4, at most 5 logged in) |
 | `--retries N` | how often to retry a request the archive failed (default 3) |
 | `--retry-delay S` | seconds before the first retry, doubled each time (default 30, so 30, 60, 120) |
@@ -340,7 +383,7 @@ and 2 if nothing could be downloaded or the input is wrong, for use in scripts.
 * **`Could not log in to the Gaia archive`.** Either the username or password is wrong (check them on the archive
   website), or the archive is down.
 * **Stopping it.** Ctrl-C stops new requests, waits for those in progress, and saves what has finished;
-  a second Ctrl-C quits straight away, without saving.
+  a second Ctrl-C, more than a second later, quits straight away without saving.
 * **`Column 'source_id' not found`.** Give the name of your source ID column with `-i`.
 * **`conda: command not found`.** Close and reopen the terminal after installing Miniforge, or on Windows use the
   "Miniforge Prompt".
@@ -366,8 +409,8 @@ More about the GaiaXPy functions used:
 [calibrate tutorial](https://gaia-dpci.github.io/GaiaXPy-website/tutorials/Calibrator%20tutorial.html),
 [convert tutorial](https://gaia-dpci.github.io/GaiaXPy-website/tutorials/Converter%20tutorial.html).
 
-**Gaia DR4**: the mean XP spectra are downloaded and calibrated as GaiaXPy 3 does; the DR4 epoch spectra are not
-supported. `-r dr3` gives the DR3 spectra.
+**Gaia DR4**: the mean XP spectra are downloaded and calibrated as GaiaXPy 3 does; the epoch spectra (`--epoch`) are
+saved as the archive has them. `-r dr3` gives the DR3 spectra.
 
 ## For developers
 * `requirements.txt` has the exact versions tested (`requirements-dev.txt` adds the test tools), and

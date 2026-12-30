@@ -4,6 +4,7 @@ which are deselected by default (run them with pytest -m network).
 """
 import logging
 import os
+import signal
 import time
 from types import SimpleNamespace
 from zipfile import BadZipFile
@@ -13,14 +14,17 @@ import pandas as pd
 import pytest
 import astropy.units as u
 from astropy.io import fits
-from astropy.table import Table
-from gaiaxpy import wl_to_pwl
+from astropy.table import MaskedColumn, Table
+from gaiaxpy import load_epoch_spectra, wl_to_pwl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 import gaiaxpy_batch as gb
 
 BAD = 999  # source ID that makes the archive reject the request (HTTP 400)
 BADCAL = 777  # source ID whose downloaded spectrum fails to calibrate
 NOXP = 888  # source IDs 800-899 have no XP spectrum
+BIG = 6917528443525529728  # a 19 digit source ID, which a float64 cannot hold exactly
 DEFAULT_WAVE = np.arange(336., 1021., 2.)  # gaiaxpy.calibrate default sampling
 
 
@@ -65,8 +69,31 @@ class FakeServer:
         good = [xid for xid in ids if not 800 <= xid < 900]
         if not good:
             return {}
+        if options['retrieval_type'] == gb.EPOCH_RETRIEVAL_TYPE:
+            return {f'{options["retrieval_type"]}_DATAMODEL_GAIA.xml': [SimpleNamespace(to_table=lambda: epochs(good))]}
         table = SimpleNamespace(to_pandas=lambda: pd.DataFrame({'source_id': good}))
         return {f'{options["retrieval_type"]}_DATAMODEL_GAIA.csv': [table]}
+
+
+def object_column(values, name):
+    column = np.empty(len(values), dtype=object)
+    column[:] = [np.ma.array(value) for value in values]
+    return MaskedColumn(column, name=name)
+
+
+def epochs(ids, ntransits=3):
+    """The archive's epoch spectra (some columns), latest transit first; the last transit has no RP spectrum"""
+    rows = [(xid, BIG + transit) for xid in ids for transit in reversed(range(ntransits))]
+    norp = [transit == BIG + ntransits - 1 for _, transit in rows]
+    samples = np.arange(60.)
+    return Table([
+        MaskedColumn([xid for xid, _ in rows], name='source_id', dtype=np.int64),
+        MaskedColumn([transit for _, transit in rows], name='transit_id', dtype=np.int64),
+        MaskedColumn(np.full(len(rows), 1700.5), name='rp_obs_time', mask=norp, unit='d', description='RP time'),
+        object_column([[] if missing else samples * (xid % 1000) for (xid, _), missing in zip(rows, norp)], 'rp_flux'),
+        # only source 1 has masked samples: empty arrays are float64 from astropy
+        object_column([[3, 4] if xid == 1 and not missing else [] for (xid, _), missing in zip(rows, norp)],
+                      'rp_masked_samples')])
 
 
 class FakeGaia:
@@ -297,22 +324,32 @@ def test_interrupt_keeps_finished(monkeypatch):
     load = server.load
 
     def slow_after_first(ids, **options):  # otherwise one worker can finish all 20 chunks before the interrupt
+        if len(server.calls) == 1:
+            for _ in range(2):  # twice at once, as from timeout -s INT
+                os.kill(os.getpid(), signal.SIGINT)
         if server.calls:
             time.sleep(0.2)
         return load(ids, **options)
 
     server.load = slow_after_first
-    real = gb.as_completed
-
-    def interrupted(futures):  # Ctrl-C after the first chunk is collected
-        iterator = real(futures)
-        yield next(iterator)
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(gb, 'as_completed', interrupted)
     stackdf, wave, failed = gb.download_xp(list(range(1, 21)), chunksize=1, workers=1)
-    assert len(stackdf) >= 1 and len(stackdf) + len(failed) == 20
+    assert len(stackdf) >= 2 and len(stackdf) + len(failed) == 20
     assert set(failed.values()) == {gb.NOT_ATTEMPTED}
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+
+def test_second_interrupt_quits(monkeypatch):
+    quits = []
+    monkeypatch.setattr(gb.os, '_exit', quits.append)
+    with gb._catch_interrupt() as interrupt:
+        signal.raise_signal(signal.SIGINT)
+        assert interrupt.time is not None and not quits
+        interrupt.time -= 2
+        signal.raise_signal(signal.SIGINT)
+    assert quits == [130]
+    monkeypatch.setattr(gb.signal, 'getsignal', lambda signum: signal.SIG_IGN)  # ignored signals stay ignored
+    with gb._catch_interrupt(), pytest.raises(KeyboardInterrupt):  # not handled: python's own handler
+        signal.raise_signal(signal.SIGINT)
 
 
 def test_archive_limit(monkeypatch):
@@ -411,9 +448,6 @@ def test_live_archive(tmp_path, release, nspectra):
     combdf = gb.batch(fname, outputstyle='fits', anonymous=True, release=release)
     assert combdf.flux.notna().sum() == nspectra and combdf.attrs['incomplete'] == 0
     assert len(os.listdir(tmp_path / 'outputspectra')) == nspectra
-
-
-BIG = 6917528443525529728  # a 19 digit source ID, which a float64 cannot hold exactly
 
 
 def test_read_ids():
@@ -805,3 +839,120 @@ def test_votable_input(archive, tmp_path):
     combdf = gb.batch(fname, anonymous=True)
     assert combdf.source_id.tolist() == [BIG, 2] and combdf.flux.notna().all() and 'teff' in combdf
     assert os.path.exists(tmp_path / 'ids_XP_spectra.csv')
+
+
+def epoch_input(tmp_path, ids):
+    fname = str(tmp_path / 'ids.csv')
+    pd.DataFrame({'source_id': ids}).to_csv(fname, index=False)
+    return fname
+
+
+def test_epochs(archive, tmp_path):
+    fname = epoch_input(tmp_path, [2, 1, NOXP, BIG + 1, 2, 'abc'])
+    fnameout, failed = gb.batch_epochs(fname, anonymous=True, chunksize=1)
+    assert archive.options['retrieval_type'] == 'EPOCH_SPECTRUM_XP' and archive.options['format'] == 'votable'
+    assert archive.options['data_release'] == 'Gaia DR4'
+    assert fnameout == str(tmp_path / 'ids_XP_epochs.parquet')
+    assert failed == {NOXP: gb.NO_XP, 'abc': gb.INVALID_ID}
+    df = pd.read_parquet(fnameout)
+    assert len(df) == 9 and set(df.source_id) == {1, 2, BIG + 1}  # exact 19 digit IDs
+    for _, transits in df.groupby('source_id'):
+        assert list(transits.transit_id) == [BIG, BIG + 1, BIG + 2]
+        assert list(transits.rp_flux.map(len)) == [60, 60, 0] and list(transits.rp_obs_time.isna()) == [0, 0, 1]
+    assert list(df[df.source_id == 1].rp_masked_samples.iloc[0]) == [3, 4]
+    schema = pq.read_schema(fnameout)
+    assert schema.field('rp_obs_time').metadata == {b'unit': b'd', b'description': b'RP time'}
+    assert schema.field('rp_masked_samples').type == pa.list_(pa.int16())
+    assert schema.metadata[b'release'] == b'Gaia DR4'
+    assert sorted(os.listdir(tmp_path)) == ['ids.csv', 'ids_XP_epochs.parquet', 'ids_XP_epochs_failed.csv']
+
+
+def test_epochs_resume(monkeypatch, tmp_path):
+    server, _ = install(monkeypatch, FakeServer(down_after=2))
+    fname = epoch_input(tmp_path, [1, NOXP, 3, 4])
+    options = dict(anonymous=True, chunksize=1, workers=1, retries=0)
+    fnameout, failed = gb.batch_epochs(fname, **options)
+    assert failed == {NOXP: gb.NO_XP, 3: gb.DOWNLOAD_FAILED, 4: gb.DOWNLOAD_FAILED}
+    assert set(pd.read_parquet(fnameout).source_id) == {1}
+    server.down_after, server.calls = None, []
+    fnameout, failed = gb.batch_epochs(fname, **options)
+    assert server.calls == [[3], [4]]  # not the source found to have no spectra either
+    assert failed == {NOXP: gb.NO_XP} and set(pd.read_parquet(fnameout).source_id) == {1, 3, 4}
+    assert not (tmp_path / 'ids_XP_epochs_parts').exists()
+
+
+def test_epochs_resume_other_list(monkeypatch, tmp_path):
+    install(monkeypatch)
+    out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
+    gb.download_epochs([1, 2], out, parts)
+    assert gb.download_epochs([2, 3], out, parts) == {}
+    assert set(pd.read_parquet(out).source_id) == {2, 3}
+
+
+def test_epochs_nothing(monkeypatch, tmp_path):
+    install(monkeypatch)
+    out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
+    with pytest.raises(ValueError, match='No XP spectra found, 1 no XP spectrum'):
+        gb.download_epochs([NOXP], out, parts)
+    install(monkeypatch, FakeServer(down_after=0))
+    with pytest.raises(gb.ArchiveUnavailable):
+        gb.download_epochs([1, 2, 3], out, parts, chunksize=1, workers=1, retries=0)
+    assert not os.path.exists(out)
+
+
+def test_epochs_unexpected_format(monkeypatch, tmp_path):
+    install(monkeypatch)
+    table = epochs([1])
+    table.rename_column('rp_flux', 'rp_new')
+    with pytest.raises(ValueError, match='Unexpected array column rp_new'):
+        gb.epoch_table(table)
+    monkeypatch.setattr(gb, 'epoch_table', lambda table: gb.pa.nothing)  # an error is raised, not a failed download
+    with pytest.raises(AttributeError):
+        gb.download_epochs([1], str(tmp_path / 'out.parquet'), str(tmp_path / 'parts'))
+
+
+def test_epochs_main(monkeypatch, tmp_path):
+    server, _ = install(monkeypatch)
+    fname = epoch_input(tmp_path, range(1, 13))
+    gb.main(['-f', fname, '--epoch', '-a', '-w', '2'])
+    assert sorted(len(call) for call in server.calls) == [2, 5, 5]
+    server.down_after = server.successes + 1
+    with pytest.raises(SystemExit) as e:
+        gb.main(['-f', fname, '--epoch', '-a', '-w', '1', '--retries', '0'])
+    assert e.value.code == 1
+    for bad in (['-u'], ['--table', 'fits'], ['--bulk'], ['-r', 'dr3'], ['-s', 'linspace', '600', '1000', '50']):
+        with pytest.raises(SystemExit) as e:
+            gb.sysargs(['-f', fname, '--epoch'] + bad)
+        assert e.value.code == 2
+    with pytest.raises(ValueError):
+        gb.Archive(release='dr3', epoch=True)
+
+
+@pytest.mark.network
+def test_live_epochs(tmp_path):
+    fname = epoch_input(tmp_path, [6727514073835183872])  # some transits lack a BP or RP spectrum
+    fnameout, failed = gb.batch_epochs(fname, anonymous=True)
+    df = pd.read_parquet(fnameout)
+    assert not failed and len(df) >= 43 and set(df.rp_flux.map(len)) == {0, 60}
+    assert len(load_epoch_spectra(fnameout, disable_info=True)[6727514073835183872]) == \
+        (df.bp_flux.map(len) > 0).sum() + (df.rp_flux.map(len) > 0).sum()
+
+
+def test_bulk_interrupt_resumes(monkeypatch, tmp_path):
+    bulk = FakeBulk({'a': (1, 100), 'b': (101, 200), 'c': (201, 300)})
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+    fname = tmp_path / 'ids.csv'
+    fname.write_text('source_id\n5\n150\n250\n')
+
+    def interrupted(url, ids):
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(1.2)  # until it is noticed, so that the other files are not started
+        return bulk.load(url, ids)
+
+    monkeypatch.setattr(gb, 'bulk_rows', interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        gb.batch(str(fname), bulk=True, workers=1)
+    assert bulk.rows == ['a']  # finished and kept
+    bulk.install(monkeypatch)
+    assert gb.batch(str(fname), bulk=True).flux.notna().sum() == 3 and sorted(bulk.rows) == ['a', 'b', 'c']
