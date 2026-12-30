@@ -765,7 +765,7 @@ def test_bulk_http(monkeypatch):
 @pytest.mark.parametrize('table', ['parquet', 'fits'])
 def test_table(archive, tmp_path, table):
     import json
-    import pyarrow.parquet as pq
+    fname = tmp_path / 'ids.csv'
     fname.write_text(f'source_id,name\n{BIG},a\n2,b\n850,c\n')
     wave = np.linspace(650, 1000, 20)
     combdf = gb.batch(str(fname), anonymous=True, table=table, sampling=wave)
