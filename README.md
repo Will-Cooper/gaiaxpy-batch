@@ -211,8 +211,8 @@ gaiaxpy-batch -f mysourceids.csv --epoch
   epoch spectra.
 * **It resumes.** Each finished request is saved as it arrives (in `mysourceids_XP_epochs_parts/` until the run ends),
   and sources already in the table are not downloaded again, so running the same command again only asks for the rest,
-  also after adding sources to your list. Sources you remove from the list are removed from the table. To download
-  everything again, delete the table.
+  also after adding sources to your list. Sources you remove from the list stay in the table. To download everything
+  again, delete the table.
 * Sources without epoch spectra, or that failed, are listed in `mysourceids_XP_epochs_failed.csv` with the reason.
   If some fail every time, try `-c 1`: one bad source fails its whole request.
 * Only the options for the input, login and requests apply (`-f`, `-i`, `-a`, `-c`, `-w`, `--retries`,

@@ -522,16 +522,33 @@ def _catch_interrupt() -> Iterator[SimpleNamespace]:
         elif time.monotonic() - interrupt.time > 1:
             os._exit(130)
 
+    previous = signal.getsignal(signal.SIGINT)
     # signals can only be handled in the main thread, and may be ignored on purpose (e.g. a shell's background job)
-    if threading.current_thread() is not threading.main_thread() \
-            or signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+    if threading.current_thread() is not threading.main_thread() or previous in (signal.SIG_IGN, None):
         yield interrupt
         return
     signal.signal(signal.SIGINT, handler)
     try:
         yield interrupt
     finally:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGINT, previous)
+
+
+@contextmanager
+def _download_pool(workers: int, archive: Archive) -> Iterator[Tuple[ThreadPoolExecutor, SimpleNamespace]]:
+    """
+    A thread pool, and the namespace of _catch_interrupt, for _completed. An error inside the context stops the
+    downloads: those in progress are not waited for, and the others are not started
+    """
+    pool = ThreadPoolExecutor(max_workers=workers)
+    with _catch_interrupt() as interrupt:
+        try:
+            yield pool, interrupt
+        except BaseException:
+            archive.stop.set()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def _completed(futures: List[Future], pool: ThreadPoolExecutor, archive: Archive,
@@ -582,18 +599,14 @@ def _request_chunks(xpids: List[int], archive: Archive, handle: Callable, chunks
     workdir = tempfile.mkdtemp(prefix='gaiaxpy_batch_')
     os.chdir(workdir)
     try:
-        with redirect_stdout(StringIO()), _catch_interrupt() as interrupt, \
+        with redirect_stdout(StringIO()), _download_pool(workers, archive) as (pool, interrupt), \
                 tqdm(total=len(xpids), desc='Downloading XP spectra', unit='source', file=sys.stderr) as pbar:
-            pool = ThreadPoolExecutor(max_workers=workers)
-            try:
-                futures = [pool.submit(_process, chunk, archive, state, pbar, handle) for chunk in xchunk]
-                for future in _completed(futures, pool, archive, interrupt):
-                    chunkres, chunksamp, chunkfailed = future.result()
-                    res.extend(chunkres)
-                    samplings.extend(chunksamp)
-                    failed.update(chunkfailed)
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)  # after an error, don't start the others
+            futures = [pool.submit(_process, chunk, archive, state, pbar, handle) for chunk in xchunk]
+            for future in _completed(futures, pool, archive, interrupt):
+                chunkres, chunksamp, chunkfailed = future.result()
+                res.extend(chunkres)
+                samplings.extend(chunksamp)
+                failed.update(chunkfailed)
     finally:
         socket.setdefaulttimeout(oldtimeout)
         os.chdir(oldcwd)
@@ -682,8 +695,9 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
                     timeout: float = TIMEOUT) -> Dict[int, str]:
     """
     Downloads the DR4 epoch XP spectra of a list of source IDs to the parquet table fnameout, one row per transit
-    (see epoch_table). Returns {source ID: reason} for those without spectra. Sources already in fnameout are not
-    downloaded again. Each finished request is kept in partdir until it is in fnameout, so running again resumes
+    (see epoch_table; not written if there are no spectra). Returns {source ID: reason} for those without spectra.
+    Sources already in fnameout stay there and are not downloaded again. Each finished request is kept in partdir
+    until it is in fnameout, so running again resumes
     """
     xpids = list(dict.fromkeys(int(xid) for xid in xpids))
     if not xpids:
@@ -704,7 +718,12 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
     todo = [xid for xid in xpids if xid not in done]
     if len(todo) < len(xpids):
         log.info(f'{len(xpids) - len(todo)} of {len(xpids)} sources already done')
-    check_space((len(todo) + len(xpids)) * EPOCH_BYTES, os.path.dirname(fnameout))  # new parts, then a new table
+    others = done.difference(xpids)
+    if others:  # perhaps removed from the list on purpose, or perhaps their IDs were damaged by a spreadsheet
+        log.warning(f'{len(others)} sources downloaded earlier (e.g. {min(others)}) are not in this list, '
+                    f'keeping them in {fnameout}')
+    # new parts, then a new table
+    check_space((len(todo) + len(xpids) + len(others)) * EPOCH_BYTES, os.path.dirname(fnameout))
     failed, abort = {}, None
     if todo:
         workers = _allowed_workers(workers, username)
@@ -714,12 +733,11 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
         (_, _, failed), abort = _request_chunks(todo, archive, save_part, chunksize, workers, timeout)
     finished = _finished_epochs(fnameout, partdir)
     done = {xid for idlist in finished.values() for xid in idlist}
-    found = _join_epochs(finished, fnameout, xpids)
+    found = _join_epochs(finished, fnameout)
     unknown = NOT_ATTEMPTED if abort else DOWNLOAD_FAILED  # e.g. chunks cancelled by an interruption
     failed = {xid: NO_XP if xid in done else failed.get(xid, unknown) for xid in xpids if xid not in found}
-    if not found:
-        raise ArchiveUnavailable(abort) if abort else _nothing_found(failed)
-    shutil.rmtree(partdir)  # everything is in the table
+    if found:
+        shutil.rmtree(partdir)  # everything is in the table
     return failed
 
 
@@ -736,13 +754,10 @@ def _finished_epochs(fnameout: str, partdir: str) -> Dict[str, List[int]]:
     return finished
 
 
-def _join_epochs(finished: Dict[str, List[int]], fnameout: str, xpids: List[int]) -> Set[int]:
-    """
-    Joins the rows of the source IDs in the finished files (see _finished_epochs) into fnameout, a piece at a time;
-    returns the IDs with rows
-    """
-    left, found, writer = set(xpids), set(), None  # the input list may have changed since the files were written
-    done = [xid for idlist in finished.values() for xid in idlist if xid in left]
+def _join_epochs(finished: Dict[str, List[int]], fnameout: str) -> Set[int]:
+    """Joins the finished files (see _finished_epochs) into fnameout, a piece at a time; returns the IDs with rows"""
+    done = [xid for idlist in finished.values() for xid in idlist]
+    left, found, writer = set(done), set(), None
     metadata = {'release': 'Gaia DR4', 'retrieval_type': EPOCH_RETRIEVAL_TYPE,
                 'sources': json.dumps(list(dict.fromkeys(done)))}
     try:
@@ -860,9 +875,8 @@ def download_bulk(xpids: List[int], partdir: str, workers: int = 4, retries: int
         log.info(f'{len(xpids)} sources, {len(urls) - len(todo)} of {len(urls)} bulk files already done, '
                  f'using {workers} workers')
         unfinished = 0
-        with redirect_stdout(StringIO()), _catch_interrupt() as interrupt, \
-                tqdm(total=len(todo), desc='Reading bulk files', unit='file', file=sys.stderr) as pbar, \
-                ThreadPoolExecutor(max_workers=workers) as pool:
+        with redirect_stdout(StringIO()), _download_pool(workers, archive) as (pool, interrupt), \
+                tqdm(total=len(todo), desc='Reading bulk files', unit='file', file=sys.stderr) as pbar:
             futures = [pool.submit(work, url) for url in todo]
             for future in _completed(futures, pool, archive, interrupt):
                 try:
@@ -1187,6 +1201,8 @@ def batch(fname: str, **kwargs) -> pd.DataFrame:
     options (sampling as an array). Returns the csv (source ID column as integers) with flux and flux_error added;
     its attrs['incomplete'] is the number of sources that could not be downloaded (worth trying again later)
     """
+    if kwargs.pop('epoch', False):
+        raise ValueError('batch saves the mean spectra, use batch_epochs for the epoch spectra')
     fname = os.path.abspath(fname)
     idcolname = kwargs.get('idcolname', 'source_id')
     release = kwargs.setdefault('release', DEFAULT_RELEASE)
@@ -1246,12 +1262,20 @@ def batch_epochs(fname: str, idcolname: str = 'source_id', anonymous: bool = Fal
     ids = df[idcolname].dropna().unique().tolist()
     stem = os.path.splitext(fname)[0] + '_XP_epochs'
     fnameout, fnamefail, partdir = stem + '.parquet', stem + '_failed.csv', stem + '_parts'
-    if os.path.exists(fnamefail):  # last time's failures go last: several in a row stop the downloads
-        before = pd.read_csv(fnamefail, dtype=str)
-        before = set(read_ids(before.source_id[before.reason == DOWNLOAD_FAILED]).dropna())
-        ids.sort(key=lambda xid: xid in before)
-    failed = {**download_epochs(ids, fnameout, partdir, username=username, password=password, **kwargs), **invalid}
+    # several failures in a row stop the downloads, so sources that failed before go last, the latest at the very end
+    before = {}
+    if os.path.exists(fnamefail):
+        table = pd.read_csv(fnamefail, dtype=str)
+        before = {xid: i for i, xid in enumerate(read_ids(table.source_id[table.reason == DOWNLOAD_FAILED]).dropna())}
+        ids.sort(key=lambda xid: before.get(xid, -1))
+    failed = download_epochs(ids, fnameout, partdir, username=username, password=password, **kwargs)
+    latest = {xid for xid, reason in failed.items() if reason == DOWNLOAD_FAILED}
+    failed = {xid: DOWNLOAD_FAILED if reason == NOT_ATTEMPTED and xid in before else reason  # still to be last
+              for xid, reason in sorted(failed.items(), key=lambda item: item[0] in latest)}
+    failed.update(invalid)
     save_failed(failed, fnamefail)
+    if not os.path.exists(fnameout):
+        raise _nothing_found(failed)
     reasons = list(failed.values())
     log.info(f'{len(ids) + len(invalid) - len(failed)} of {len(ids) + len(invalid)} sources have epoch XP spectra'
              f'{_summary(reasons)}: {pq.read_metadata(fnameout).num_rows} transits saved to {fnameout}')

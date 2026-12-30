@@ -880,13 +880,15 @@ def test_epochs_resume(monkeypatch, tmp_path):
     assert not (tmp_path / 'ids_XP_epochs_parts').exists()
 
 
-def test_epochs_resume_other_list(monkeypatch, tmp_path):
+def test_epochs_other_list(monkeypatch, tmp_path, caplog):
     server, _ = install(monkeypatch)
     out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
     gb.download_epochs([1, 2], out, parts)
     server.calls = []
-    assert gb.download_epochs([2, 3], out, parts) == {}
-    assert server.calls == [[3]] and list(pd.read_parquet(out).source_id) == [2] * 3 + [3] * 3
+    monkeypatch.setattr(gb.log, 'propagate', True)
+    assert gb.download_epochs([2, 3], out, parts) == {}  # 1 was removed, or its ID was damaged
+    assert server.calls == [[3]] and list(pd.read_parquet(out).source_id) == [1] * 3 + [2] * 3 + [3] * 3
+    assert '1 sources downloaded earlier (e.g. 1) are not in this list' in caplog.text
 
 
 def test_epochs_parts_left_behind(monkeypatch, tmp_path):
@@ -915,21 +917,35 @@ def test_epochs_rerun_keeps_table(monkeypatch, tmp_path):
         gb.batch_epochs(fname, **options)
 
 
-def test_epochs_failures_go_last(monkeypatch, tmp_path):
+def failing_server(monkeypatch, bad):
+    """A fake archive that always answers requests for the source IDs in bad with a server error"""
     server, _ = install(monkeypatch)
-    load, always = server.load, {2, 3, 4}
+    load = server.load
 
     def failing(ids, **options):
-        if always & set(ids):
+        if bad & set(ids):
+            server.calls.append(list(ids))
             raise OSError('Error 500:\nServer error')
         return load(ids, **options)
 
     server.load = failing
-    fname = epoch_input(tmp_path, range(1, 9))
+    return server
+
+
+def test_epochs_failures_go_last(monkeypatch, tmp_path):
+    bad = {1, 2, 3, 4, 5, 6}
+    server = failing_server(monkeypatch, bad)
+    fname = epoch_input(tmp_path, range(1, 10))
     options = dict(anonymous=True, chunksize=1, workers=1, retries=0)
-    assert set(gb.batch_epochs(fname, **options)[1]) == set(range(2, 9))  # stops after three failures
+    with pytest.raises(gb.ArchiveError, match='3 download failed, 6 not attempted'):  # three failures stop it
+        gb.batch_epochs(fname, **options)
+    with pytest.raises(gb.ArchiveError):
+        gb.batch_epochs(fname, **options)
     fnameout, failed = gb.batch_epochs(fname, **options)
-    assert set(failed) == always and set(pd.read_parquet(fnameout).source_id) == {1, 5, 6, 7, 8}
+    assert set(failed) == bad and set(pd.read_parquet(fnameout).source_id) == {7, 8, 9}
+    assert [xid for call in server.calls for xid in call] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3]
+    bad.discard(5)  # recovers, and is reached although the others still fail
+    assert set(gb.batch_epochs(fname, **options)[1]) == {1, 2, 3, 4, 6}
 
 
 def test_epochs_space(monkeypatch, tmp_path):
@@ -958,14 +974,12 @@ def test_epoch_table_nan():
 
 
 def test_epochs_nothing(monkeypatch, tmp_path):
-    install(monkeypatch)
-    out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
-    with pytest.raises(ValueError, match='No XP spectra found, 1 no XP spectrum'):
-        gb.download_epochs([NOXP], out, parts)
-    install(monkeypatch, FakeServer(down_after=0))
-    with pytest.raises(gb.ArchiveUnavailable):
-        gb.download_epochs([1, 2, 3], out, parts, chunksize=1, workers=1, retries=0)
-    assert not os.path.exists(out)
+    server, _ = install(monkeypatch)
+    fname = epoch_input(tmp_path, [NOXP])
+    for _ in range(2):  # the second time from what was kept
+        with pytest.raises(ValueError, match='No XP spectra found, 1 no XP spectrum'):
+            gb.batch_epochs(fname, anonymous=True)
+    assert server.calls == [[NOXP]] and not (tmp_path / 'ids_XP_epochs.parquet').exists()
 
 
 def test_epochs_unexpected_format(monkeypatch, tmp_path):
@@ -1025,3 +1039,50 @@ def test_bulk_interrupt_resumes(monkeypatch, tmp_path):
     assert bulk.rows == ['a']  # finished and kept
     bulk.install(monkeypatch)
     assert gb.batch(str(fname), bulk=True).flux.notna().sum() == 3 and sorted(bulk.rows) == ['a', 'b', 'c']
+
+
+def test_batch_refuses_epoch(archive, tmp_path):
+    with pytest.raises(ValueError, match='use batch_epochs'):
+        gb.batch(epoch_input(tmp_path, [1]), anonymous=True, epoch=True)
+    assert not archive.calls
+
+
+def test_interrupt_with_own_handler(monkeypatch):
+    server, _ = install(monkeypatch)
+    load = server.load
+
+    def interrupted(ids, **options):
+        if len(server.calls) == 1:
+            signal.raise_signal(signal.SIGINT)
+        time.sleep(0.2)
+        return load(ids, **options)
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    server.load = interrupted
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        stackdf, _, failed = gb.download_xp(list(range(1, 21)), chunksize=1, workers=1)
+        assert signal.getsignal(signal.SIGINT) is handler
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert len(stackdf) >= 2 and set(failed.values()) == {gb.NOT_ATTEMPTED}
+
+
+def test_bulk_error_stops(monkeypatch, tmp_path):
+    bulk = FakeBulk({name: (i * 100 + 1, i * 100 + 99) for i, name in enumerate('abcdefg')})
+    bulk.install(monkeypatch)
+    install(monkeypatch)
+
+    def missing(url, ids):
+        bulk.rows.append(url)
+        time.sleep(0.2)
+        raise OSError('HTTP Error 404: Not Found')
+
+    monkeypatch.setattr(gb, 'bulk_rows', missing)
+    fname = epoch_input(tmp_path, [i * 100 + 5 for i in range(7)])
+    with pytest.raises(OSError, match='404'):
+        gb.batch(fname, bulk=True, workers=1)
+    time.sleep(0.5)
+    assert len(bulk.rows) <= 2  # the other files are not started
