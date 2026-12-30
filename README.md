@@ -437,4 +437,4 @@ Please cite GaiaXPy following the instructions on its
 [documentation page](https://gaiaxpy.readthedocs.io/en/latest/cite.html); this version was tested with GaiaXPy 3.0.0.
 
 If you use the software from this repository, please cite the latest version through this Zenodo badge:
-[![DOI](https://zenodo.org/badge/501233453.svg)](https://zenodo.org/badge/latestdoi/501233453)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.6627325.svg)](https://doi.org/10.5281/zenodo.6627325)
