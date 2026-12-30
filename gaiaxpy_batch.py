@@ -45,7 +45,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from tqdm import tqdm
 
-__version__ = '2.0.2'  # the single source of the version, read by pyproject.toml
+__version__ = '2.1.0'  # the single source of the version, read by pyproject.toml
 
 log = logging.getLogger('gaiaxpy_batch')
 
