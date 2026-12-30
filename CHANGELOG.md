@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.2.0 (2026-12-30)
+
+### Added
+- `gaiaxpy-batch mcp`: an MCP server, with which AI assistants such as Claude can find Gaia sources by name, convert
+  DR3 source IDs to DR4, query the archive, and download spectra in the background. Also as a Claude Code plugin.
+- Releases are published on PyPI (`pip install gaiaxpy-batch`) and in the MCP registry.
+
+### Changed
+- The archive's notices are printed to stderr instead of stdout.
+
 ## 2.1.0 (2026-12-30)
 For GaiaXPy 3.0.0 and Gaia DR4.
 

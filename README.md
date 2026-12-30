@@ -1,10 +1,17 @@
-# GaiaXPy - Batch
+# gaiaxpy-batch: bulk download of Gaia spectra
+<!-- mcp-name: io.github.Will-Cooper/gaiaxpy-batch -->
 Download the Gaia DR4 (or DR3) BP/RP ("XP") spectra of a list of sources, however long, and save them as
 csv tables and, if you like, one FITS or txt file per object. It can also download the DR4
 [epoch spectra](#epoch-spectra---epoch), one per transit.
 You give it a csv file of Gaia source IDs; it fetches the spectra from the
 [Gaia archive](https://gea.esac.esa.int/archive/) and turns them into flux against wavelength with
 [GaiaXPy](https://github.com/gaia-dpci/GaiaXPy), the official Gaia tool for XP spectra.
+
+```bash
+pip install gaiaxpy-batch
+gaiaxpy-batch -a -f my_sources.csv --table parquet
+```
+or [ask an AI assistant](#ai-assistants-mcp-server), such as Claude, to do it for you.
 
 Contents:
 [Quick start](#quick-start) ·
@@ -13,6 +20,7 @@ Contents:
 [Examples](#examples) ·
 [Epoch spectra](#epoch-spectra---epoch) ·
 [What you get](#what-you-get) ·
+[AI assistants](#ai-assistants-mcp-server) ·
 [All the options](#all-the-options) ·
 [Troubleshooting](#troubleshooting) ·
 [How it works](#how-it-works-and-do-you-need-it) ·
@@ -51,7 +59,7 @@ Type the commands into a terminal (on Windows, the "Miniforge Prompt" installed 
    ```bash
    gaiaxpy-batch --version
    ```
-   which prints the versions, e.g. `gaiaxpy-batch 2.1.0 (GaiaXPy 3.0.0)`.
+   which prints the versions, e.g. `gaiaxpy-batch 2.2.0 (GaiaXPy 3.0.0)`.
 6. **Run the example**, five sources, without logging in:
    ```bash
    gaiaxpy-batch -a -f examples/example_ids.csv -n name -o fits
@@ -68,7 +76,8 @@ Type the commands into a terminal (on Windows, the "Miniforge Prompt" installed 
 To update later, run `git pull` (or download the ZIP again), then
 `conda env update -f environment.yml --prune`.
 
-Alternatively, without conda (Python 3.11 or newer):
+Alternatively, without conda (Python 3.11 or newer), `pip install gaiaxpy-batch` in an environment of your own, or
+with the exact versions this was tested with, from the downloaded repository:
 ```bash
 python3 -m venv env            # creates a folder called env
 source env/bin/activate        # on Windows: env\Scripts\activate
@@ -96,7 +105,7 @@ Gaia DR4 208760841091097472,charles
 
 Where to get source IDs:
 * **The Gaia archive**: [gea.esac.esa.int/archive](https://gea.esac.esa.int/archive/), "Search", "Advanced (ADQL)".
-  [`examples/find_ids.adql`](examples/find_ids.adql) is an example query (the DR4 sources within 20 pc with XP spectra);
+  [`examples/find_ids.adql`](https://github.com/Will-Cooper/gaiaxpy-batch/blob/main/examples/find_ids.adql) is an example query (the DR4 sources within 20 pc with XP spectra);
   download the result as csv.
 * **SIMBAD**: the "Gaia DR4 ..." (or "Gaia DR3 ...") identifier of each object.
 * **Cross-matches** of your own catalogue with `gaiadr4.gaia_source` (or `gaiadr3.gaia_source`).
@@ -340,6 +349,41 @@ t = Table.read('examples/outputspectra/example_1.fits')
 print(t['wave'], t['flux'], t['fluxerror'], t.meta['SOURCEID'])
 ```
 
+## AI assistants (MCP server)
+`gaiaxpy-batch mcp` is an [MCP](https://modelcontextprotocol.io) server: it gives an AI assistant tools to find Gaia
+sources and download their spectra, so that you can ask for "the Gaia spectra of TRAPPIST-1 and Barnard's star" or
+"the DR4 epoch spectra of the sources in `my_sources.csv`". It runs on your computer and saves the files there
+(in `~/gaia_spectra` unless you say otherwise), so it works in assistants that run there too, not on a website.
+
+With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, download it once, so that
+the assistant does not wait for it the first time:
+```bash
+uvx gaiaxpy-batch --version
+```
+then, in **Claude Code**, install the plugin:
+```
+/plugin install gaiaxpy-batch --marketplace Will-Cooper/gaiaxpy-batch
+```
+or add only the server, from a terminal: `claude mcp add --scope user gaia-spectra -- uvx gaiaxpy-batch mcp`.
+In **Claude Desktop** and most other assistants, add this to the MCP configuration file:
+```json
+{"mcpServers": {"gaia-spectra": {"command": "uvx", "args": ["gaiaxpy-batch", "mcp"]}}}
+```
+Without uv, give the full path of an installed `gaiaxpy-batch` as the command, and `mcp` as its only argument.
+
+| Tool | What it does |
+|---|---|
+| `find_gaia_sources` | source IDs of named objects (from SIMBAD), and the DR4 IDs of DR3 IDs |
+| `query_gaia_archive` | runs an ADQL query and saves the result as a csv (at most 50 000 rows without logging in) |
+| `download_gaia_spectra` | starts a download of mean or epoch spectra, in the background |
+| `check_gaia_download` | the progress of a download, and its files |
+| `stop_gaia_download` | stops a download, keeping what it has |
+
+Downloads carry on if you close the assistant. Next to its spectra each has a `<name>_download.log`, with what
+`gaiaxpy-batch` printed, and a `<name>_download.json`, with the options it ran with.
+The server uses the archive anonymously unless `GAIA_USERNAME` and `GAIA_PASSWORD` are both set in its environment
+(see [Logging in](#logging-in)); do not type your password to the assistant.
+
 ## All the options
 ```
 gaiaxpy-batch -f FILE [options]
@@ -430,7 +474,7 @@ saved as the archive has them. `-r dr3` gives the DR3 spectra.
   ```
 * GitHub Actions runs the tests on the pinned versions and on the newest allowed versions (Python 3.11 to 3.14,
   Linux, macOS and Windows), weekly as well as on every pull request.
-* Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+* Changes are listed in [CHANGELOG.md](https://github.com/Will-Cooper/gaiaxpy-batch/blob/main/CHANGELOG.md).
 
 ## Citing
 Please cite GaiaXPy following the instructions on its

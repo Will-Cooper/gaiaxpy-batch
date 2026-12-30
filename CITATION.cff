@@ -8,12 +8,13 @@ abstract: >-
   archive's request limits, in parallel, with retries, or read from its bulk files, and calibrated or
   converted with GaiaXPy. They are saved as csv, parquet or fits tables and, optionally, one fits or txt
   file per object. The DR4 epoch XP spectra are saved as the archive has them, in one parquet table.
+  An MCP server lets AI assistants find sources and download their spectra.
 authors:
   - family-names: "Cooper"
     given-names: "W. J."
     orcid: "https://orcid.org/0000-0003-3501-8967"
     affiliation: "University of Hertfordshire, Centre for Astrophysics Research"
-version: "2.1.0"
+version: "2.2.0"
 date-released: "2026-12-30"
 license: BSD-3-Clause
 repository-code: "https://github.com/Will-Cooper/gaiaxpy-batch"
