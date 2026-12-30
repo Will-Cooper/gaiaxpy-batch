@@ -20,6 +20,6 @@ and resume, which a script calling GaiaXPy or astroquery directly would have to 
    ending in `_failed.csv` with the reason: tell the user how many. Many Gaia
    sources have no published spectrum.
 
-If the tools are missing, the server did not start: it needs [uv](https://docs.astral.sh/uv/), and its first start
-downloads the packages it uses, which can take longer than Claude waits. Run `uvx gaiaxpy-batch --version` once, then
-reconnect. The same command line does everything the tools do: `uvx gaiaxpy-batch -a -f ids.csv --table parquet`.
+If the tools are missing, the server did not start. It needs [uv](https://docs.astral.sh/uv/) and Python 3.11 or newer,
+and its first start downloads the packages it uses, which can take longer than Claude waits: ask the user to reconnect
+it with `/mcp`.

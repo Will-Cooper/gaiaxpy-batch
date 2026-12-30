@@ -382,7 +382,7 @@ Without uv, give the full path of an installed `gaiaxpy-batch` as the command, a
 Downloads carry on if you close the assistant. Next to its spectra each has a `<name>_download.log`, with what
 `gaiaxpy-batch` printed, and a `<name>_download.json`, with the options it ran with.
 The server uses the archive anonymously unless `GAIA_USERNAME` and `GAIA_PASSWORD` are both set in its environment
-(see [Logging in](#logging-in)); do not type your password to the assistant.
+(see [Logging in](#logging-in)), which the plugin has settings for; do not type your password to the assistant.
 
 ## All the options
 ```
@@ -475,6 +475,9 @@ saved as the archive has them. `-r dr3` gives the DR3 spectra.
 * GitHub Actions runs the tests on the pinned versions and on the newest allowed versions (Python 3.11 to 3.14,
   Linux, macOS and Windows), weekly as well as on every pull request.
 * Changes are listed in [CHANGELOG.md](https://github.com/Will-Cooper/gaiaxpy-batch/blob/main/CHANGELOG.md).
+
+After a release, move the Claude Code plugin to it, once it is on PyPI: put the version in `plugin/pyproject.toml`
+(twice) and `plugin/.claude-plugin/plugin.json`, and run `uv lock --no-config --upgrade` in `plugin/`.
 
 ## Citing
 Please cite GaiaXPy following the instructions on its

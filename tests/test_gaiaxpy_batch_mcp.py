@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 
 from astropy.table import Table
 from mcp import Client, StdioServerParameters
@@ -331,6 +332,16 @@ def test_versions_agree():
     assert listing['version'] == listing['packages'][0]['version'] == gb.__version__
     assert f'version: "{gb.__version__}"' in (root / 'CITATION.cff').read_text()
     assert f"mcp-name: {listing['name']} -->" in (root / 'README.md').read_text()
+
+
+def test_plugin_versions_agree():
+    """The plugin has a version that is on PyPI, as its lockfile needs, so it follows after a release"""
+    plugin = Path(__file__).parents[1] / 'plugin'
+    version = json.loads((plugin / '.claude-plugin' / 'plugin.json').read_text())['version']
+    project = tomllib.loads((plugin / 'pyproject.toml').read_text())['project']
+    locked = {package['name']: package for package in tomllib.loads((plugin / 'uv.lock').read_text())['package']}
+    assert project['version'] == version and project['dependencies'] == [f'gaiaxpy-batch=={version}']
+    assert locked['gaiaxpy-batch']['version'] == locked['gaiaxpy-batch-plugin']['version'] == version
 
 
 @pytest.mark.network

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- The Claude Code plugin runs exact versions of its packages, from a lockfile, and has settings for an archive account.
+
 ## 2.2.0 (2026-12-30)
 
 ### Added

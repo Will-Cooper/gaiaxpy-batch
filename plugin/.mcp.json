@@ -1,11 +1,23 @@
 {
   "mcpServers": {
     "gaia-spectra": {
-      "command": "uvx",
+      "command": "uv",
       "args": [
-        "gaiaxpy-batch",
-        "mcp"
-      ]
+        "run",
+        "--directory",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--project",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--frozen",
+        "--no-dev",
+        "--no-config",
+        "--no-python-downloads",
+        "${CLAUDE_PLUGIN_ROOT}/server.py"
+      ],
+      "env": {
+        "GAIA_USERNAME": "${user_config.gaia_username}",
+        "GAIA_PASSWORD": "${user_config.gaia_password}"
+      }
     }
   }
 }

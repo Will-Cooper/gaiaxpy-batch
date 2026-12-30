@@ -1,0 +1,6 @@
+[project]
+name = "gaiaxpy-batch-plugin"
+version = "2.2.0"
+description = "The exact packages that the Claude plugin of gaiaxpy-batch runs (see uv.lock)"
+requires-python = ">=3.11"
+dependencies = ["gaiaxpy-batch==2.2.0"]

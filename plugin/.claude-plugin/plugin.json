@@ -1,6 +1,7 @@
 {
   "name": "gaiaxpy-batch",
   "displayName": "Gaia spectra",
+  "version": "2.2.0",
   "description": "Find Gaia sources and bulk download their BP/RP (XP) spectra from Gaia DR4 and DR3: calibrated mean spectra and epoch spectra, for one source or millions",
   "author": {
     "name": "Will Cooper"
@@ -16,5 +17,20 @@
     "gaiaxpy",
     "dr4",
     "bp-rp"
-  ]
+  ],
+  "userConfig": {
+    "gaia_username": {
+      "type": "string",
+      "title": "Gaia archive username",
+      "description": "Optional, for larger requests: leave empty to use the archive without logging in. Accounts are free.",
+      "default": ""
+    },
+    "gaia_password": {
+      "type": "string",
+      "title": "Gaia archive password",
+      "description": "Only with a username",
+      "sensitive": true,
+      "default": ""
+    }
+  }
 }
