@@ -706,7 +706,10 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
     os.makedirs(partdir, exist_ok=True)
 
     def save_part(idlist: List[int], spectra: Optional[Table]) -> Results:
-        table = pa.table({'source_id': pa.array([], pa.int64())}) if spectra is None else epoch_table(spectra)
+        try:
+            table = pa.table({'source_id': pa.array([], pa.int64())}) if spectra is None else epoch_table(spectra)
+        except ValueError as e:
+            raise ValueError(f'{e}, in the request for {", ".join(map(str, idlist))}') from e
         # the IDs asked for, so that a rerun also skips the sources without epoch spectra
         table = table.replace_schema_metadata({'sources': json.dumps(idlist)})
         part = os.path.join(partdir, f'{idlist[0]}.parquet')
@@ -714,7 +717,8 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
         os.replace(part + '.tmp', part)  # only complete requests count as done
         return [], [], {}
 
-    done = {xid for idlist in _finished_epochs(fnameout, partdir).values() for xid in idlist}
+    finished = _finished_epochs(fnameout, partdir)
+    done = {xid for idlist in finished.values() for xid in idlist}
     todo = [xid for xid in xpids if xid not in done]
     if len(todo) < len(xpids):
         log.info(f'{len(xpids) - len(todo)} of {len(xpids)} sources already done')
@@ -722,6 +726,10 @@ def download_epochs(xpids: List[int], fnameout: str, partdir: str, chunksize: Op
     if others:  # perhaps removed from the list on purpose, or perhaps their IDs were damaged by a spreadsheet
         log.warning(f'{len(others)} sources downloaded earlier (e.g. {min(others)}) are not in this list, '
                     f'keeping them in {fnameout}')
+    if not todo and list(finished) == [fnameout]:  # nothing to add to the table
+        found = set(pc.unique(pq.read_table(fnameout, columns=['source_id'])['source_id']).to_pylist())
+        shutil.rmtree(partdir)
+        return {xid: NO_XP for xid in xpids if xid not in found}
     # new parts, then a new table
     check_space((len(todo) + len(xpids) + len(others)) * EPOCH_BYTES, os.path.dirname(fnameout))
     failed, abort = {}, None
@@ -773,6 +781,11 @@ def _join_epochs(finished: Dict[str, List[int]], fnameout: str) -> Set[int]:
                     if writer is None:
                         writer = pq.ParquetWriter(fnameout + '.tmp', table.schema.with_metadata(metadata),
                                                   compression='zstd')
+                    if not table.schema.equals(writer.schema):
+                        changed = {field.name for field in set(table.schema) ^ set(writer.schema)}
+                        raise ValueError(f'The archive has changed the columns of the epoch spectra '
+                                         f'({", ".join(sorted(changed)) or "their order"}): {file} does not match '
+                                         f'{list(finished)[0]}, move that away and run again')
                     writer.write_table(table)
                     found.update(pc.unique(table['source_id']).to_pylist())
     finally:

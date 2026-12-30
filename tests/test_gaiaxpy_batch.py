@@ -955,6 +955,25 @@ def test_epochs_space(monkeypatch, tmp_path):
     for ids in ([1, 2], [1, 2, 3]):
         gb.download_epochs(ids, str(tmp_path / 'out.parquet'), str(tmp_path / 'parts'))
     assert sizes == [4, 4]  # the parts of the new sources, and the table
+    gb.download_epochs([1, 2, 3], str(tmp_path / 'out.parquet'), str(tmp_path / 'parts'))
+    assert len(sizes) == 2 and os.listdir(tmp_path) == ['out.parquet']  # nothing to do
+
+
+def test_epochs_columns_changed(monkeypatch, tmp_path):
+    install(monkeypatch)
+    out, parts = str(tmp_path / 'out.parquet'), str(tmp_path / 'parts')
+    gb.download_epochs([1], out, parts)
+    real = gb.epoch_table
+    monkeypatch.setattr(gb, 'epoch_table', lambda table: real(table).drop_columns(['rp_obs_time']))
+    with pytest.raises(ValueError, match=r'changed the columns of the epoch spectra \(rp_obs_time\)'):
+        gb.download_epochs([1, 2], out, parts)
+    assert set(pd.read_parquet(out).source_id) == {1} and '2.parquet' in os.listdir(parts)  # nothing lost
+
+    def refuse(table):
+        raise ValueError('Unexpected array column x')
+    monkeypatch.setattr(gb, 'epoch_table', refuse)
+    with pytest.raises(ValueError, match='column x, in the request for 3'):
+        gb.download_epochs([1, 3], out, parts)
 
 
 def test_epoch_table_nan():
