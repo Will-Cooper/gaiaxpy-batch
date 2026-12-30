@@ -374,7 +374,7 @@ Without uv, give the full path of an installed `gaiaxpy-batch` as the command, a
 | Tool | What it does |
 |---|---|
 | `find_gaia_sources` | source IDs of named objects (from SIMBAD), and the DR4 IDs of DR3 IDs |
-| `query_gaia_archive` | runs an ADQL query and saves the result as a csv |
+| `query_gaia_archive` | runs an ADQL query and saves the result as a csv (at most 50 000 rows without logging in) |
 | `download_gaia_spectra` | starts a download of mean or epoch spectra, in the background |
 | `check_gaia_download` | the progress of a download, and its files |
 | `stop_gaia_download` | stops a download, keeping what it has |

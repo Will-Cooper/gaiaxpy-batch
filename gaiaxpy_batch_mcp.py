@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from io import StringIO
 import json
+import math
 import os
 import re
 import signal
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Annotated, Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -36,13 +37,17 @@ DEAD_AFTER = 60.  # seconds without one before a download is taken to have been 
 WAIT = 20.  # seconds that a call waits for a download to finish: few enough for the time limits of clients
 LOG_LINES = 15
 QUERY_POLL = 2.  # seconds
+ANONYMOUS_ROWS = 50000  # the archive cuts longer query results without saying so, unless logged in
 JOB_ENDS = ('COMPLETED', 'ERROR', 'ABORTED')  # phases of an archive job
 FORMATS = {'parquet': ['--table', 'parquet'], 'fits': ['--table', 'fits'], 'csv': [],
            'fits_per_source': ['-o', 'fits'], 'txt_per_source': ['-o', 'txt']}
-STATES = {0: 'finished', 1: 'incomplete', 2: 'failed', 130: 'stopped'}  # by exit status of gaiaxpy-batch
+STOPPED = 130  # as the exit status of Ctrl-C
+STATES = {0: 'finished', 1: 'incomplete', 2: 'failed', STOPPED: 'stopped'}  # by exit status of gaiaxpy-batch
 ANSI_PATTERN = re.compile(r'\x1b\[\w')  # tqdm moving the cursor
-PROGRESS_PATTERN = re.compile(r'(\d+)/(\d+) \[')  # of tqdm
+PROGRESS_PATTERN = re.compile(r'[^|]*\|[^|]*\| *(\d+)/(\d+) \[[^\]]*\]')  # a tqdm bar; messages can follow it
 NAME_PATTERN = re.compile(r'[\w.+-]+')
+
+START_LOCK = threading.Lock()  # tools run in threads: one download at a time is checked and started
 
 SourceID = Annotated[str, Field(pattern=r'^\d{1,19}$')]  # text: many clients round 19 digit numbers
 Release = Annotated[Literal['dr4', 'dr3'], Field(description='Gaia data release; source IDs differ between them')]
@@ -73,6 +78,12 @@ def _stem(output_dir: str, name: str) -> str:
     return os.path.join(_folder(output_dir), name)
 
 
+def _credentials() -> Tuple[Optional[str], Optional[str]]:
+    """Username and password for the archive, both None (anonymous) unless both are set"""
+    username, password = os.environ.get('GAIA_USERNAME'), os.environ.get('GAIA_PASSWORD')
+    return (username, password) if username and password else (None, None)
+
+
 def _simbad(name: str) -> List[Dict[str, str]]:
     """The object with this name in SIMBAD, one row per Gaia ID it has (gaia_id empty if none); no rows if unknown"""
     quoted = name.replace("'", "''")
@@ -98,7 +109,7 @@ def _simbad(name: str) -> List[Dict[str, str]]:
 
 def _archive_query(adql: str):
     """The result of an ADQL query as an astropy table, run as a queued job: the archive refuses others when busy"""
-    archive = gb.Archive(retries=2, delay=5.)
+    archive = gb.Archive(*_credentials(), retries=2, delay=5.)
     try:
         job = archive.retry(lambda: archive.session().launch_job_async(adql, background=True), 'Sending the query')
         while (phase := archive.retry(lambda: job.get_phase(update=True), 'Checking the query')) not in JOB_ENDS:
@@ -177,7 +188,12 @@ def query_gaia_archive(
         raise ToolError(f'{path} already exists: choose another name')
     df = _archive_query(adql).to_pandas()
     df.to_csv(path, index=False)
-    return {'file': path, 'rows': len(df), 'first_rows': df.head(5).astype(str).to_dict('records')}
+    result = {'file': path, 'rows': len(df), 'first_rows': df.head(5).astype(str).to_dict('records')}
+    if len(df) == ANONYMOUS_ROWS and _credentials()[0] is None:
+        result['warning'] = (f'Probably incomplete: without logging in, the archive returns only the first '
+                             f'{ANONYMOUS_ROWS} rows. Split the query (e.g. by ranges of random_index), or have the '
+                             f'user set GAIA_USERNAME and GAIA_PASSWORD for this server')
+    return result
 
 
 @server.tool(annotations=ToolAnnotations(title='Download Gaia spectra', read_only_hint=False, destructive_hint=True,
@@ -194,7 +210,8 @@ def download_gaia_spectra(
             'and RP spectra of every transit, for variability; about 8 sources a minute'))] = 'mean',
         release: Release = 'dr4',
         wavelength_range: Annotated[Optional[List[float]], Field(min_length=3, max_length=3, description=(
-            'Mean spectra only: first and last wavelength and step in nm, within 330 to 1050, e.g. [400, 1000, 2]. '
+            'Mean spectra only: first and last wavelength and step in nm, within 330 to 1050, e.g. [400, 1000, 2] '
+            '(ends at the last whole step). '
             "GaiaXPy's default if not given"))] = None,
         file_format: Annotated[Literal['parquet', 'fits', 'csv', 'fits_per_source', 'txt_per_source'], Field(
             description='Mean spectra only: one table, or also one file per source')] = 'parquet',
@@ -212,39 +229,37 @@ def download_gaia_spectra(
     if kind == 'epoch' and (wavelength_range or bulk or file_format != 'parquet' or release != 'dr4'):
         raise ToolError('Epoch spectra are only in DR4, and are saved as the archive has them in one parquet table: '
                         'leave out wavelength_range, bulk, file_format and release')
-    if input_file is None:
-        stem = _stem(output_dir, name)
-        path, id_column, text = stem + '.csv', 'source_id', '\n'.join(['source_id', *source_ids]) + '\n'
-        if os.path.exists(path):
-            with open(path) as f:
-                if f.read() != text:
-                    raise ToolError(f'{path} already exists with other sources: choose another name')
-    else:
-        path, text = os.path.abspath(os.path.expanduser(input_file)), None
-        stem = os.path.splitext(path)[0]
-    if _state(stem) == 'running':
-        raise ToolError(f'{stem} is already being downloaded: follow it with check_gaia_download')
     sampling = None
     if wavelength_range:
         start, end, step = wavelength_range
         if not (start < end and 0 < step <= end - start):
             raise ToolError('wavelength_range must be [first, last, step] with first < last and a positive step')
-        sampling = ['linspace', str(start), str(end), str(round((end - start) / step) + 1)]
-    if text is not None:
-        with open(path, 'w') as f:
-            f.write(text)
-    try:
-        gb.validate_inputs(path, id_column, sampling=gb.parse_sampling(*sampling) if sampling else None,
-                           release=release)
-    except (OSError, ValueError) as e:
-        raise ToolError(str(e)) from e
+        steps = math.floor((end - start) / step + 1e-9)
+        sampling = ['linspace', str(start), str(start + steps * step), str(steps + 1)]
+    if input_file is None:
+        stem, id_column = _stem(output_dir, name), 'source_id'
+        path = stem + '.csv'
+    else:
+        path = os.path.abspath(os.path.expanduser(input_file))
+        stem = os.path.splitext(path)[0]
     args = ['-f', path, '-i', id_column, '-r', release]
-    if not (os.environ.get('GAIA_USERNAME') and os.environ.get('GAIA_PASSWORD')):
+    if _credentials()[0] is None:
         args.append('--anonymous')
     args += ['--epoch'] if kind == 'epoch' else FORMATS[file_format] + ['--bulk'] * bulk
     if sampling:
         args += ['-s', *sampling]
-    _start(stem, args)
+    with START_LOCK:
+        if _state(stem) == 'running':
+            raise ToolError(f'{stem} is already being downloaded: follow it with check_gaia_download, or choose '
+                            f'another name for other sources')
+        if source_ids is not None:
+            _write_ids(path, source_ids)
+        try:
+            gb.validate_inputs(path, id_column, sampling=gb.parse_sampling(*sampling) if sampling else None,
+                               release=release)
+        except (OSError, ValueError) as e:
+            raise ToolError(str(e)) from e
+        _start(stem, args)
     return _wait(stem)
 
 
@@ -264,7 +279,7 @@ def check_gaia_download(
 def stop_gaia_download(
         download: Annotated[str, Field(description='The download returned by download_gaia_spectra')]
 ) -> Dict[str, Any]:
-    """Stops a download: requests in progress finish, and the spectra downloaded so far are saved"""
+    """Stops a download: requests in progress finish (this can take minutes), then the spectra so far are saved"""
     stem = _known(download)
     if _state(stem) == 'running':
         with open(stem + '_download.stop', 'w'):
@@ -279,23 +294,47 @@ def _known(download: str) -> str:
     return stem
 
 
+def _write_ids(path: str, source_ids: List[str]):
+    """Saves the source IDs as a csv, which may exist already only if it has the same ones (to resume)"""
+    text = '\n'.join(['source_id', *source_ids]) + '\n'
+    try:
+        with open(path, 'x') as f:
+            f.write(text)
+    except FileExistsError:
+        with open(path) as f:
+            if f.read() != text:
+                raise ToolError(f'{path} already exists with other sources: choose another name') from None
+
+
 def _start(stem: str, args: List[str]):
     """Starts gaiaxpy-batch with args in the background, writing to <stem>_download.log"""
     if os.path.exists(stem + '_download.stop'):
         os.remove(stem + '_download.stop')
-    _write_job(stem, {'args': args, 'status': None})
+    _write_job(stem, {'args': args, 'started': time.time(), 'status': None})
+    # apart from this process, so that closing the assistant does not end it
+    detached = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
     with open(stem + '_download.log', 'w') as logfile:
-        # a session of its own, so that closing the assistant does not end it
-        detached = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' \
-            else {'start_new_session': True}
-        subprocess.Popen([sys.executable, '-m', 'gaiaxpy_batch_mcp', stem], stdin=subprocess.DEVNULL, stdout=logfile,
-                         stderr=logfile, cwd=os.path.dirname(stem), **detached)
+        # -P: without importing Python files that happen to be in the folder of the sources
+        subprocess.Popen([sys.executable, '-P', '-m', 'gaiaxpy_batch_mcp', stem], stdin=subprocess.DEVNULL,
+                         stdout=logfile, stderr=logfile, cwd=os.path.dirname(stem), **detached)
 
 
 def _write_job(stem: str, job: Dict[str, Any]):
-    with open(stem + '_download.json.tmp', 'w') as f:
+    path = stem + '_download.json'
+    with open(path + '.tmp', 'w') as f:
         json.dump(job, f)
-    os.replace(stem + '_download.json.tmp', stem + '_download.json')
+    for attempt in range(20):
+        try:
+            return os.replace(path + '.tmp', path)
+        except PermissionError:  # Windows, while _state is reading it
+            if attempt == 19:
+                raise
+            time.sleep(0.1)
+
+
+def _read_job(stem: str) -> Dict[str, Any]:
+    with open(stem + '_download.json') as f:
+        return json.load(f)
 
 
 def _state(stem: str) -> Optional[str]:
@@ -303,8 +342,7 @@ def _state(stem: str) -> Optional[str]:
     path = stem + '_download.json'
     if not os.path.exists(path):
         return None
-    with open(path) as f:
-        status = json.load(f)['status']
+    status = _read_job(stem)['status']
     if status is not None:
         return STATES.get(status, 'failed')
     return 'running' if time.time() - os.path.getmtime(path) < DEAD_AFTER else 'killed'
@@ -318,39 +356,60 @@ def _wait(stem: str) -> Dict[str, Any]:
     return _describe(stem)
 
 
+def _outputs(stem: str) -> List[str]:
+    """The files that a download has saved, without those of earlier downloads of the same name"""
+    job = _read_job(stem)
+    epoch = '--epoch' in job['args']
+    folder, prefix = os.path.split(stem + ('_XP_epochs' if epoch else '_XP_spectra'))
+    paths = [os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.startswith(prefix)]
+    # the epoch table also has what earlier runs finished; 2 s is the coarsest resolution of file times
+    paths = [path for path in paths if os.path.isfile(path)
+             and (epoch or os.path.getmtime(path) >= job['started'] - 2)]
+    perobject = os.path.join(folder, 'outputspectra')
+    return paths + [perobject] * (bool(paths) and '-o' in job['args'] and os.path.isdir(perobject))
+
+
 def _describe(stem: str) -> Dict[str, Any]:
     """The state, progress, files and last messages of a download"""
     state = _state(stem)
     with open(stem + '_download.log', errors='replace') as f:
         lines = re.split(r'[\r\n]+', ANSI_PATTERN.sub('', f.read()))
-    progress = [match for line in lines for match in PROGRESS_PATTERN.finditer(line)]
-    folder, prefix = os.path.split(stem + '_XP_')
-    result = {'download': stem, 'state': state,
-              'messages': [line for line in lines if line.strip() and not PROGRESS_PATTERN.search(line)][-LOG_LINES:]}
+    progress = [match for match in map(PROGRESS_PATTERN.match, lines) if match]
+    messages = [PROGRESS_PATTERN.sub('', line, count=1).strip() for line in lines]
+    result = {'download': stem, 'state': state, 'messages': [line for line in messages if line][-LOG_LINES:]}
     if progress:
         result['progress'] = f'{progress[-1].group(1)} of {progress[-1].group(2)}'
     if state != 'running':
-        result['files'] = sorted(os.path.join(folder, file) for file in os.listdir(folder) if file.startswith(prefix))
+        result['files'] = _outputs(stem)
     if state in ('incomplete', 'killed', 'stopped'):
-        result['next'] = 'Epoch and bulk downloads resume if download_gaia_spectra is called again with the same ' \
-                         'arguments. For others, use the failed csv in files as input_file'
+        args = _read_job(stem)['args']
+        failed = [path for path in result.get('files', []) if path.endswith('_failed.csv')]
+        if '--epoch' in args or '--bulk' in args:
+            result['next'] = 'To resume, call download_gaia_spectra again with the same arguments'
+        elif failed:
+            result['next'] = f'For the sources that are missing, use {failed[0]} as input_file'
+        else:
+            result['next'] = 'Nothing was saved: call download_gaia_spectra again with the same arguments'
     return result
 
 
 def run_job(stem: str):
     """The background process of a download: runs gaiaxpy-batch, showing signs of life, and records its exit status"""
-    path, stop = stem + '_download.json', stem + '_download.stop'
-    with open(path) as f:
-        job = json.load(f)
-    finished = threading.Event()
+    job, stop = _read_job(stem), stem + '_download.stop'
+    finished, stopped = threading.Event(), threading.Event()
+
+    def ignore(signum, frame):
+        """Of SIGINT, except while downloading, when gaiaxpy-batch handles it: so that no output is cut short"""
 
     def heartbeat():
         while not finished.wait(HEARTBEAT):
-            os.utime(path)
-            if os.path.exists(stop):
-                os.remove(stop)
-                signal.raise_signal(signal.SIGINT)  # as Ctrl-C: gaiaxpy-batch saves what has finished
+            os.utime(stem + '_download.json')
+            # only once, as a second Ctrl-C makes gaiaxpy-batch quit without saving
+            if os.path.exists(stop) and not stopped.is_set() and signal.getsignal(signal.SIGINT) is not ignore:
+                stopped.set()
+                signal.raise_signal(signal.SIGINT)
 
+    signal.signal(signal.SIGINT, ignore)
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
     job['status'] = 2  # unless it gets to the end
@@ -358,12 +417,12 @@ def run_job(stem: str):
         gb.main(job['args'])
         job['status'] = 0
     except SystemExit as e:
-        job['status'] = e.code
-    except KeyboardInterrupt:
-        job['status'] = 130
+        job['status'] = STOPPED if stopped.is_set() else e.code
     finally:
         finished.set()
         thread.join()
+        if os.path.exists(stop):
+            os.remove(stop)
         _write_job(stem, job)
 
 

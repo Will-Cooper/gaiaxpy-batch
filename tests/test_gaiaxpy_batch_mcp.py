@@ -1,5 +1,6 @@
 """Tests for gaiaxpy_batch_mcp. SIMBAD, the archive and the download processes are mocked, except in network tests."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 import os
@@ -7,7 +8,6 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import threading
 import time
 
 from astropy.table import Table
@@ -81,7 +81,9 @@ def popen(monkeypatch):
     monkeypatch.setattr(gm.subprocess, 'Popen', lambda command, **kwargs: started.append(command))
     monkeypatch.setattr(gm, 'WAIT', 0.)
     monkeypatch.delenv('GAIA_USERNAME', raising=False)
-    return started
+    interrupt = signal.getsignal(signal.SIGINT)
+    yield started
+    signal.signal(signal.SIGINT, interrupt)  # run_job changes it, as it has a process to itself
 
 
 def job_args(download):
@@ -152,11 +154,26 @@ def test_query(monkeypatch, tmp_path):
         call('query_gaia_archive', adql='select', name='q2', output_dir=str(tmp_path))
 
 
+@pytest.mark.parametrize('user, warned', [(None, True), ('user', False)])
+def test_query_cut_by_the_archive(monkeypatch, tmp_path, user, warned):
+    for name in ('GAIA_USERNAME', 'GAIA_PASSWORD'):
+        monkeypatch.setenv(name, user) if user else monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(gm, 'ANONYMOUS_ROWS', 2)
+    archives = []
+    init = gb.Archive.__init__
+    monkeypatch.setattr(gb.Archive, '__init__',
+                        lambda self, *args, **kwargs: archives.append(args) or init(self, *args, **kwargs))
+    fake_archive(monkeypatch, FakeJob(Table({'source_id': [1, 2]})))
+    result = call('query_gaia_archive', adql='select', name='q', output_dir=str(tmp_path))
+    assert ('warning' in result) == warned and archives == [(user, user)]
+
+
 def test_download_arguments(popen, monkeypatch, tmp_path):
     ids = ['4472832822427129472', '5']
     result = call('download_gaia_spectra', source_ids=ids, name='a', output_dir=str(tmp_path),
                   wavelength_range=[400, 1000, 2])
-    assert result['state'] == 'running' and popen == [[sys.executable, '-m', 'gaiaxpy_batch_mcp', str(tmp_path / 'a')]]
+    assert result['state'] == 'running'
+    assert popen == [[sys.executable, '-P', '-m', 'gaiaxpy_batch_mcp', str(tmp_path / 'a')]]
     args = gb.sysargs(job_args(result['download']))
     assert args.anonymous and args.table == 'parquet' and args.release == 'dr4' and not args.epoch
     assert len(args.sampling) == 301 and args.sampling[0] == 400 and args.sampling[-1] == 1000
@@ -173,9 +190,22 @@ def test_download_arguments(popen, monkeypatch, tmp_path):
     table = tmp_path / 'mine.csv'
     table.write_text('id\n5\n')
     result = call('download_gaia_spectra', input_file=str(table), id_column='id', file_format='fits_per_source',
-                  release='dr3', bulk=False)
+                  release='dr3', wavelength_range=[400, 1000, 7])
     args = gb.sysargs(job_args(result['download']))
     assert args.outputstyle == 'fits' and args.release == 'dr3' and args.idcolname == 'id'
+    assert args.sampling[1] - args.sampling[0] == pytest.approx(7) and args.sampling[-1] == 995  # the step is kept
+
+
+def test_parallel_downloads_with_one_name(popen, tmp_path):
+    def start(source_id):
+        try:
+            return call('download_gaia_spectra', source_ids=[source_id], name='a', output_dir=str(tmp_path))
+        except RuntimeError as e:
+            return str(e)
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(start, map(str, range(1, 9))))
+    assert len(popen) == 1 and sum(isinstance(result, dict) for result in results) == 1
+    assert isinstance(results[int(pd.read_csv(tmp_path / 'a.csv').source_id[0]) - 1], dict)
 
 
 @pytest.mark.parametrize('arguments, message', [
@@ -197,9 +227,11 @@ def test_download_refuses(popen, tmp_path, arguments, message):
 def test_check_and_stop(popen, tmp_path):
     stem = call('download_gaia_spectra', source_ids=['1'], name='a', output_dir=str(tmp_path))['download']
     with open(stem + '_download.log', 'w') as f:
-        f.write('1 sources\nDownloading:  0%| | 0/9 [00:00<?]\rDownloading: 22%| | 2/9 [00:09<?]\x1b[A\n\n')
+        f.write('1 sources\nDownloading:  0%| | 0/9 [00:00<?]\r'
+                'Downloading: 22%| | 2/9 [00:09<?]WARNING: retrying\x1b[A\n\n')
     result = call('check_gaia_download', download=stem)
-    assert result['progress'] == '2 of 9' and result['messages'] == ['1 sources'] and 'files' not in result
+    assert result['progress'] == '2 of 9' and 'files' not in result
+    assert result['messages'] == ['1 sources', 'WARNING: retrying']
     call('stop_gaia_download', download=stem)
     assert os.path.exists(stem + '_download.stop')
     os.utime(stem + '_download.json', (1, 1))
@@ -211,10 +243,12 @@ def test_check_and_stop(popen, tmp_path):
 
 
 @pytest.mark.parametrize('outcome, state', [(None, 'finished'), (SystemExit(1), 'incomplete'),
-                                            (SystemExit(2), 'failed'), (KeyboardInterrupt(), 'stopped')])
+                                            (SystemExit(2), 'failed')])
 def test_run_job(popen, monkeypatch, tmp_path, outcome, state):
     stem = call('download_gaia_spectra', source_ids=['1'], name='a', output_dir=str(tmp_path))['download']
     (tmp_path / 'a_XP_spectra.parquet').touch()
+    (tmp_path / 'a_XP_spectra.csv').touch()
+    os.utime(tmp_path / 'a_XP_spectra.csv', (1, 1))  # of an earlier download
 
     def main(argv):
         assert argv == job_args(stem)
@@ -224,7 +258,25 @@ def test_run_job(popen, monkeypatch, tmp_path, outcome, state):
     gm.run_job(stem)
     result = call('check_gaia_download', download=stem)
     assert result['state'] == state and result['files'] == [str(tmp_path / 'a_XP_spectra.parquet')]
-    assert ('next' in result) == (state in ('incomplete', 'stopped'))
+    assert ('next' in result) == (state == 'incomplete')
+
+
+@pytest.mark.parametrize('options, failed, following', [
+    ({'kind': 'epoch'}, False, 'To resume'), ({'bulk': True}, False, 'To resume'), ({}, False, 'Nothing was saved'),
+    ({'file_format': 'fits_per_source'}, True, '_failed.csv as input_file')])
+def test_outputs_and_next(popen, tmp_path, options, failed, following):
+    stem = call('download_gaia_spectra', source_ids=['1'], name='a', output_dir=str(tmp_path), **options)['download']
+    (tmp_path / 'outputspectra').mkdir()
+    epochs = tmp_path / 'a_XP_epochs.parquet'
+    epochs.touch()
+    os.utime(epochs, (1, 1))  # an epoch table is still right if there was nothing to add to it
+    if failed:
+        (tmp_path / 'a_XP_spectra_failed.csv').touch()
+    gm._write_job(stem, {**gm._read_job(stem), 'status': 1})
+    result = call('check_gaia_download', download=stem)
+    assert following in result['next']
+    assert (str(epochs) in result['files']) == ('kind' in options)
+    assert (str(tmp_path / 'outputspectra') in result['files']) == failed
 
 
 def test_run_job_stops_and_shows_life(popen, monkeypatch, tmp_path):
@@ -234,18 +286,22 @@ def test_run_job_stops_and_shows_life(popen, monkeypatch, tmp_path):
     states = []
 
     def main(argv):
+        open(stem + '_download.stop', 'w').close()  # before downloading: kept until it can be acted on
+        time.sleep(0.3)
+        states.append(gm._state(stem))
         with gb._catch_interrupt() as interrupt:
-            time.sleep(0.3)
-            states.append(gm._state(stem))
-            open(stem + '_download.stop', 'w').close()
             deadline = time.monotonic() + 5
             while interrupt.time is None and time.monotonic() < deadline:
                 time.sleep(0.01)
             states.append(interrupt.time is not None)
+            interrupt.time -= 2  # a second Ctrl-C now would quit without saving
+            time.sleep(0.3)
+        time.sleep(0.3)  # saving is not interrupted either
+        raise SystemExit(1)
     monkeypatch.setattr(gb, 'main', main)
     gm.run_job(stem)
-    assert states == ['running', True] and signal.getsignal(signal.SIGINT) is signal.default_int_handler
-    assert threading.active_count() < 10 and not os.path.exists(stem + '_download.stop')
+    assert states == ['running', True] and gm._state(stem) == 'stopped'
+    assert not os.path.exists(stem + '_download.stop')
 
 
 def test_unexpected_error_is_failed(popen, monkeypatch, tmp_path):
