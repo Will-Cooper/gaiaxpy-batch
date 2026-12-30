@@ -11,7 +11,11 @@ You give it a csv file of Gaia source IDs; it fetches the spectra from the
 pip install gaiaxpy-batch
 gaiaxpy-batch -a -f my_sources.csv --table parquet
 ```
-or [ask an AI assistant](#ai-assistants-mcp-server), such as Claude, to do it for you.
+or let an AI assistant do it for you, with the [MCP server](#ai-assistants-mcp-server). In Claude Code, with
+[uv](https://docs.astral.sh/uv/getting-started/installation/) installed:
+```
+/plugin install gaiaxpy-batch --marketplace Will-Cooper/gaiaxpy-batch
+```
 
 Contents:
 [Quick start](#quick-start) ·

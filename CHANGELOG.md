@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `skill-plugin/`: a plugin with only a skill, for Claude's plugin directory, which tells Claude to use the
+  `gaiaxpy-batch` command.
+
 ## 2.2.0 (2026-12-30)
 
 ### Added

@@ -1,0 +1,37 @@
+{
+  "name": "gaiaxpy-batch-skill",
+  "displayName": "Gaia spectra (gaiaxpy-batch)",
+  "version": "2.2.0",
+  "description": "Download spectra from the Gaia space mission: BP/RP (XP) spectra of Gaia DR4 and DR3, mean or epoch, for one star or a list of any length",
+  "author": {
+    "name": "Will Cooper"
+  },
+  "homepage": "https://github.com/Will-Cooper/gaiaxpy-batch",
+  "repository": "https://github.com/Will-Cooper/gaiaxpy-batch",
+  "license": "BSD-3-Clause",
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://github.com/Will-Cooper/gaiaxpy-batch#readme",
+  "supportUrl": "https://github.com/Will-Cooper/gaiaxpy-batch/issues",
+  "keywords": [
+    "gaia",
+    "astronomy",
+    "spectra",
+    "spectroscopy",
+    "gaiaxpy",
+    "dr4",
+    "dr3",
+    "bp-rp",
+    "xp-spectra"
+  ],
+  "network": {
+    "hosts": [
+      "gea.esac.esa.int",
+      "cdn.gea.esac.esa.int",
+      "simbad.cds.unistra.fr",
+      "simbad.idia.ac.za",
+      "simbad.harvard.edu",
+      "pypi.org",
+      "files.pythonhosted.org"
+    ]
+  }
+}
