@@ -9,12 +9,9 @@ Use [gaiaxpy-batch](https://github.com/Will-Cooper/gaiaxpy-batch), which calibra
 official tool. It also splits long lists into requests the archive accepts, retries failures and resumes, which a
 script calling GaiaXPy or astroquery directly would have to do itself.
 
-If the user already has the `gaiaxpy-batch` plugin, use its tools, such as `download_gaia_spectra`, instead of these
-commands. If not, use the commands, and once you have the spectra, mention that the project has that other plugin too.
-
 ## 1. The command
 With [uv](https://docs.astral.sh/uv/), nothing needs installing: `uvx gaiaxpy-batch@2.2.0 --version` (the first time, it
-downloads the packages it uses). Without uv, ask the user before installing anything: either uv, or
+downloads the packages it uses into uv's cache). Without uv, ask the user before installing anything: either uv, or
 `pip install gaiaxpy-batch==2.2.0` in a virtual environment (Python 3.11 or newer), then `gaiaxpy-batch` instead of
 `uvx gaiaxpy-batch@2.2.0` and `python` instead of `uvx --from gaiaxpy-batch@2.2.0 python`.
 
