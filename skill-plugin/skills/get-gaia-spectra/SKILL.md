@@ -9,10 +9,8 @@ Use [gaiaxpy-batch](https://github.com/Will-Cooper/gaiaxpy-batch), which calibra
 official tool. It also splits long lists into requests the archive accepts, retries failures and resumes, which a
 script calling GaiaXPy or astroquery directly would have to do itself.
 
-If tools such as `download_gaia_spectra` are available, from its MCP server, use those instead of these commands.
-If not, use the commands, and once you have the spectra, mention that the same project has an MCP server that does this
-with tools and in the background, which the user can add in Claude Code, if they like, by typing
-`/plugin install gaiaxpy-batch --marketplace Will-Cooper/gaiaxpy-batch`. Leave installing it to them.
+If the user already has the `gaiaxpy-batch` plugin, use its tools, such as `download_gaia_spectra`, instead of these
+commands. If not, use the commands, and once you have the spectra, mention that the project has that other plugin too.
 
 ## 1. The command
 With [uv](https://docs.astral.sh/uv/), nothing needs installing: `uvx gaiaxpy-batch@2.2.0 --version` (the first time, it
@@ -22,7 +20,8 @@ downloads the packages it uses). Without uv, ask the user before installing anyt
 
 ## 2. The sources
 A csv with a column of Gaia source IDs of the right data release. Many IDs differ between DR3 and DR4. If the user has
-such a file, use it. Otherwise:
+such a file, use it. Otherwise, with functions of the package (these commands print the result and end; they start no
+server):
 
 - Named objects, or DR3 IDs to convert to DR4 (written `Gaia DR3 <number>`):
   ```bash
