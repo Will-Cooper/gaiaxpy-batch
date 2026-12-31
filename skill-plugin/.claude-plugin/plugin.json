@@ -22,16 +22,5 @@
     "dr3",
     "bp-rp",
     "xp-spectra"
-  ],
-  "network": {
-    "hosts": [
-      "gea.esac.esa.int",
-      "cdn.gea.esac.esa.int",
-      "simbad.cds.unistra.fr",
-      "simbad.idia.ac.za",
-      "simbad.harvard.edu",
-      "pypi.org",
-      "files.pythonhosted.org"
-    ]
-  }
+  ]
 }
