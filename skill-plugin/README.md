@@ -11,12 +11,9 @@ resumes.
 Claude must be able to run commands. It uses [uv](https://docs.astral.sh/uv/getting-started/installation/) if you have
 it, or asks you before installing gaiaxpy-batch with pip.
 
-The same project has another plugin, `gaiaxpy-batch`, which is not needed for this one. Claude mentions it, and uses its
-tools if you already have it.
-
 ## What it runs, sends and saves
 The plugin is only written instructions: it has no code of its own, hooks or servers. Following them, Claude
-- downloads gaiaxpy-batch, and the packages it uses, from PyPI;
+- downloads gaiaxpy-batch 2.2.0, whose source is in the repository of this plugin, and the packages it uses, from PyPI;
 - sends source IDs and queries to the ESA Gaia archive, and the names of the objects you ask for to SIMBAD;
 - saves the spectra on the computer it runs on, next to the list of sources.
 

@@ -334,8 +334,8 @@ def test_versions_agree():
     assert f"mcp-name: {listing['name']} -->" in (root / 'README.md').read_text()
     plugin = root / 'skill-plugin'
     assert json.loads((plugin / '.claude-plugin' / 'plugin.json').read_text())['version'] == gb.__version__
-    skill = (plugin / 'skills' / 'get-gaia-spectra' / 'SKILL.md').read_text()
-    assert set(re.findall(r'gaiaxpy-batch(?:@|==)([\w.]+)', skill)) == {gb.__version__}
+    text = (plugin / 'skills' / 'get-gaia-spectra' / 'SKILL.md').read_text() + (plugin / 'README.md').read_text()
+    assert set(re.findall(r'gaiaxpy-batch(?:@|==| )(\d[\w.]+\d)', text)) == {gb.__version__}
 
 
 @pytest.mark.network
