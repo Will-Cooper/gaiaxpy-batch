@@ -11,8 +11,8 @@ resumes.
 Claude must be able to run commands. It uses [uv](https://docs.astral.sh/uv/getting-started/installation/) if you have
 it, or asks you before installing gaiaxpy-batch with pip.
 
-The same project has an [MCP server](https://github.com/Will-Cooper/gaiaxpy-batch#ai-assistants-mcp-server), a separate
-plugin that is not needed for this one. Claude mentions it, and uses its tools if you have installed it.
+The same project has another plugin, `gaiaxpy-batch`, which is not needed for this one. Claude mentions it, and uses its
+tools if you already have it.
 
 ## What it runs, sends and saves
 The plugin is only written instructions: it has no code of its own, hooks or servers. Following them, Claude
